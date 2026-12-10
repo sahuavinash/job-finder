@@ -40,6 +40,9 @@ struct Profile {
     /// Starting value of the dashboard's Min score slider
     #[serde(default = "default_min_score")]
     dashboard_min_score: i64,
+    /// Drop jobs whose title/summary mention none of core_skills or ai_skills
+    #[serde(default = "default_true")]
+    require_skill_match: bool,
     remote_allowed_locations: Vec<String>,
     keep_days: i64,
     max_ai_scores_per_run: usize,
@@ -50,6 +53,10 @@ struct Profile {
     /// Drop jobs posted more than this many days ago
     #[serde(default = "default_max_post_age")]
     max_post_age_days: i64,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_min_score() -> i64 {
@@ -435,9 +442,27 @@ fn looks_like_job_page(url: &str) -> bool {
     job_sites.iter().any(|s| u.contains(s)) || u.contains("/job") || u.contains("career")
 }
 
+/// "Tech Lead - .NET job at StarRez - Instahyre" → ("Tech Lead - .NET", "StarRez")
+/// "Optum hiring Senior Engineer Job in Hyderābād" → ("Senior Engineer", "Optum")
+fn tidy_title(title: &str, company: &str) -> (String, String) {
+    let t = title.trim();
+    if let Some(c) = Regex::new(r"^(.+?) job at (.+?) - Instahyre$").unwrap().captures(t) {
+        return (c[1].to_string(), c[2].to_string());
+    }
+    if let Some(c) = Regex::new(r"^(.+?) hiring (.+?) Job in .+$").unwrap().captures(t) {
+        return (c[2].to_string(), c[1].to_string());
+    }
+    let t = Regex::new(r"\s*[|–-]\s*(LinkedIn|Naukri\.com|Naukri|Indeed|Glassdoor|Instahyre|Foundit|Shine\.com|TimesJobs|Cutshort)\s*$")
+        .unwrap()
+        .replace(t, "")
+        .to_string();
+    (t, company.to_string())
+}
+
 fn push_job(out: &mut Vec<Job>, title: &str, company: &str, location: &str, url: &str, posted: &str, salary: &str, email: &str, summary: &str) {
     let url = url.trim();
-    let title = title.trim();
+    let (title, company) = tidy_title(title, company);
+    let (title, company) = (title.as_str(), company.as_str());
     if url.is_empty() || title.is_empty() || !url.starts_with("http") {
         return;
     }
@@ -469,6 +494,19 @@ fn post_age_days(posted: &str, today: NaiveDate) -> Option<i64> {
     }
     if t.len() >= 10 {
         if let Ok(d) = NaiveDate::parse_from_str(&t[..10], "%Y-%m-%d") {
+            return Some((today - d).num_days().max(0));
+        }
+    }
+    // "30/10/2026", "30-10-2026", "4 Dec 2026", "Dec 4, 2026", "04 December 2026"
+    let cleaned = t.replace(',', " ").replace("posted on", "").replace("posted", "");
+    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    for f in ["%d/%m/%Y", "%d-%m-%Y", "%d %b %Y", "%d %B %Y", "%b %d %Y", "%B %d %Y"] {
+        if let Ok(d) = NaiveDate::parse_from_str(&cleaned, f) {
+            return Some((today - d).num_days().max(0));
+        }
+    }
+    if let Some(m) = Regex::new(r"\b(\d{1,2})[/-](\d{1,2})[/-](\d{4})\b").unwrap().captures(&t) {
+        if let Some(d) = NaiveDate::from_ymd_opt(m[3].parse().unwrap_or(0), m[2].parse().unwrap_or(0), m[1].parse().unwrap_or(0)) {
             return Some((today - d).num_days().max(0));
         }
     }
@@ -836,9 +874,22 @@ async fn main() -> Result<()> {
         let slot = current_slot();
         let per_run = p.searches_per_run.max(1).min(p.searches.len().max(1));
         let run_no = now.ordinal() as usize * 4 + slot;
-        let queries: Vec<&String> = (0..per_run)
-            .map(|i| &p.searches[(run_no * per_run + i) % p.searches.len()])
-            .collect();
+        // Every run includes LinkedIn searches (jobs + HR posts) and other portals, each list taking turns
+        let li: Vec<&String> = p.searches.iter().filter(|q| q.to_lowercase().contains("linkedin")).collect();
+        let other: Vec<&String> = p.searches.iter().filter(|q| !q.to_lowercase().contains("linkedin")).collect();
+        let mut queries: Vec<&String> = vec![];
+        let li_n = if other.is_empty() { per_run } else if li.is_empty() { 0 } else { (per_run + 1) / 2 };
+        for i in 0..li_n.min(li.len().max(1)) {
+            if !li.is_empty() {
+                queries.push(li[(run_no * li_n + i) % li.len()]);
+            }
+        }
+        let other_n = per_run - queries.len();
+        for i in 0..other_n {
+            if !other.is_empty() {
+                queries.push(other[(run_no * other_n.max(1) + i) % other.len()]);
+            }
+        }
         println!("Slot {slot}: {} web searches", queries.len());
         for q in queries {
             match groq_search(g, q, &today, p.max_post_age_days).await {
@@ -864,6 +915,15 @@ async fn main() -> Result<()> {
 
     // Keep only recent postings. Relative dates ("3 days ago") become real dates for the dashboard.
     let today_d = now.date_naive();
+    // Drop jobs that mention none of your skills (e.g. building architects, sales, writers)
+    if p.require_skill_match {
+        let before = found.len();
+        found.retain(|j| {
+            let text = format!("{} {}", j.title, j.summary).to_lowercase();
+            p.core_skills.iter().chain(p.ai_skills.iter()).any(|s| has_word(&text, s))
+        });
+        println!("Match at least one of your skills: {} of {}", found.len(), before);
+    }
     let before = found.len();
     found.retain_mut(|j| match post_age_days(&j.posted, today_d) {
         Some(age) if age > p.max_post_age_days => false,
@@ -941,7 +1001,22 @@ async fn main() -> Result<()> {
     db.jobs.retain(|j| {
         (j.first_seen.is_empty() || j.first_seen >= cutoff)
             && post_age_days(&j.posted, today_d).map_or(true, |a| a <= max_age)
+            && (!p.require_skill_match || {
+                let text = format!("{} {}", j.title, j.summary).to_lowercase();
+                p.core_skills.iter().chain(p.ai_skills.iter()).any(|s| has_word(&text, s))
+            })
     });
+    // Tidy titles and dates of jobs saved by earlier versions
+    for j in db.jobs.iter_mut() {
+        let (t, c) = tidy_title(&j.title, &j.company);
+        j.title = t;
+        if !c.is_empty() {
+            j.company = c;
+        }
+        if let Some(age) = post_age_days(&j.posted, today_d) {
+            j.posted = (today_d - Duration::days(age)).format("%Y-%m-%d").to_string();
+        }
+    }
     db.max_post_age_days = max_age;
     db.dashboard_min_score = p.dashboard_min_score;
     db.jobs.sort_by(|a, b| b.first_seen.cmp(&a.first_seen).then(b.score.cmp(&a.score)));
@@ -974,4 +1049,27 @@ async fn futures_join<F: std::future::Future<Output = bool>>(futs: Vec<F>) -> Ve
         results.extend(futures::future::join_all(batch).await);
     }
     results
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn dates() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        assert_eq!(post_age_days("30/10/2026", today), Some(41));
+        assert_eq!(post_age_days("4 Dec 2026", today), Some(6));
+        assert_eq!(post_age_days("Dec 4, 2026", today), Some(6));
+        assert_eq!(post_age_days("Posted on 08-12-2026", today), Some(2));
+        assert_eq!(post_age_days("2026-12-08", today), Some(2));
+        assert_eq!(post_age_days("3 days ago", today), Some(3));
+        assert_eq!(post_age_days("30+ days ago", today), Some(30));
+        assert_eq!(post_age_days("", today), None);
+    }
+    #[test]
+    fn titles() {
+        assert_eq!(tidy_title("Tech Lead - .NET job at StarRez - Instahyre", ""), ("Tech Lead - .NET".into(), "StarRez".into()));
+        assert_eq!(tidy_title("Optum hiring Senior Full Stack Engineer (Core .Net) Job in Hyderābād", ""), ("Senior Full Stack Engineer (Core .Net)".into(), "Optum".into()));
+        assert_eq!(tidy_title(".NET Lead - Coforge | Naukri.com", "Coforge").0, ".NET Lead - Coforge");
+    }
 }

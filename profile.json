@@ -43,6 +43,7 @@
   "max_post_age_days": 10,
   "keep_days": 10,
   "dashboard_min_score": 40,
+  "require_skill_match": true,
   "max_ai_scores_per_run": 30,
   "max_cover_letters_per_run": 8,
   "min_score_for_cover_letter": 60

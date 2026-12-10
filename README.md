@@ -54,7 +54,9 @@ If GitHub drops one trigger, the next hour catches up. A skipped check takes a f
 - **Google Alerts** (free, uses no AI tokens), see below.
 - **Remotive** remote jobs.
 
-The `searches` list alternates a portal search with a LinkedIn-post search, so every run covers both.
+**Every run includes a LinkedIn search** (LinkedIn Jobs or HR hiring posts) plus one other portal. Lines containing `linkedin` take turns on their own, and the other portals take turns separately.
+
+**Why LinkedIn shows fewer jobs than Instahyre or Glassdoor:** LinkedIn hides most job pages from search engines unless you're logged in, so AI web search sees only some of them. The agent doesn't log in to LinkedIn or scrape it (that's against LinkedIn's terms and gets blocked). To get more LinkedIn jobs, add Google Alerts for LinkedIn (see below). They're free and use no AI tokens.
 
 LinkedIn **groups** and the logged-in **hashtag feed** need a LinkedIn login, so no tool can read them automatically. Public hiring posts that search engines index are found through the searches above.
 
@@ -68,13 +70,22 @@ LinkedIn **groups** and the logged-in **hashtag feed** need a LinkedIn login, so
      "https://www.google.com/alerts/feeds/1234567890/9876543210"
    ],
    ```
-Add as many alerts as you like. Good ones: `#hiring ".NET" Hyderabad`, `"GenAI engineer" hiring India`, `"LangChain" jobs Hyderabad`.
+Add as many alerts as you like. Good ones:
+- `site:linkedin.com/jobs ".NET" lead Hyderabad` (LinkedIn job pages)
+- `site:linkedin.com/posts hiring ".NET" Hyderabad` (HR hiring posts)
+- `#hiring ".NET" Hyderabad`
+- `"GenAI engineer" hiring India`
+- `"LangChain" jobs Hyderabad`
 
 (Google Jobs, the job box in Google search, has no free feed, so Google Alerts is the free way to get Google results.)
+
+## Only relevant jobs
+`require_skill_match: true` drops any job whose title and summary mention none of your `core_skills` or `ai_skills`. This removes results like building architects, interior designers, sales and writing jobs. Set it to `false` to keep everything.
 
 ## Only recent jobs
 - `max_post_age_days` (default **10**) in `profile.json`: jobs posted earlier are dropped, both new ones and ones already on the dashboard. "3 days ago" style dates are turned into real dates.
 - `keep_days` (default **10**): jobs are removed 10 days after they were first found. Your Applied / Interview counts stay, because they're saved in your browser.
+- Dates like `2026-12-04`, `4 Dec 2026`, `Dec 4, 2026`, `04/12/2026` and `3 days ago` are all understood.
 - Jobs with no posting date are kept, because their age can't be checked.
 
 ## Dashboard filters
