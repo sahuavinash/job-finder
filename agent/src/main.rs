@@ -162,6 +162,12 @@ fn source_from_url(url: &str) -> String {
         ("glassdoor.", "Glassdoor"),
         ("hirist.", "Hirist"),
         ("wellfound.", "Wellfound"),
+        ("turing.com", "Turing"),
+        ("uplers.", "Uplers"),
+        ("arc.dev", "Arc.dev"),
+        ("weworkremotely.", "We Work Remotely"),
+        ("himalayas.app", "Himalayas"),
+        ("remoteok.", "RemoteOK"),
         ("cutshort.", "Cutshort"),
         ("iimjobs.", "iimjobs"),
         ("shine.", "Shine"),
@@ -438,7 +444,7 @@ async fn pause() {
 
 fn looks_like_job_page(url: &str) -> bool {
     let u = url.to_lowercase();
-    let job_sites = ["linkedin.com/jobs", "linkedin.com/posts", "linkedin.com/feed/update", "naukri.com", "monster", "shine.com", "timesjobs.", "apna.co", "indeed.", "foundit.", "instahyre.com", "glassdoor.", "hirist.", "iimjobs.", "cutshort.", "wellfound.", "greenhouse.io", "lever.co", "workday", "smartrecruiters", "ashbyhq"];
+    let job_sites = ["turing.com/jobs", "uplers.", "arc.dev", "weworkremotely.", "himalayas.app", "remoteok.", "linkedin.com/jobs", "linkedin.com/posts", "linkedin.com/feed/update", "naukri.com", "monster", "shine.com", "timesjobs.", "apna.co", "indeed.", "foundit.", "instahyre.com", "glassdoor.", "hirist.", "iimjobs.", "cutshort.", "wellfound.", "greenhouse.io", "lever.co", "workday", "smartrecruiters", "ashbyhq"];
     job_sites.iter().any(|s| u.contains(s)) || u.contains("/job") || u.contains("career")
 }
 
@@ -549,6 +555,7 @@ async fn groq_search(g: &Groq, query: &str, today: &str, max_age: i64) -> Result
 Today is TODAY. Only include jobs POSTED IN THE LAST MAXAGE DAYS; skip anything older or with no sign of being recent. \
 Only include jobs you actually found in the search results, with the exact URL of the job posting. Never invent jobs, links or emails. \
 Results can be job pages on portals OR hiring posts by HR / recruiters (for example LinkedIn posts with #hiring). \
+For remote job sites, only include roles open to candidates in India or worldwide (skip US-only / EU-only). \
 For a hiring post: title = the role being hired, company = the hiring company, url = the post's URL, contact_email = the email written in the post. \
 Your final answer must be ONLY this JSON, with no other text: {\"jobs\":[{\"title\":\"\",\"company\":\"\",\"location\":\"\",\"url\":\"\",\"posted\":\"posting date as YYYY-MM-DD, or the page's text like 3 days ago\",\
 \"salary\":\"if shown, else empty\",\"contact_email\":\"recruiter email only if it is written in the posting, else empty\",\
@@ -875,8 +882,11 @@ async fn main() -> Result<()> {
         let per_run = p.searches_per_run.max(1).min(p.searches.len().max(1));
         let run_no = now.ordinal() as usize * 4 + slot;
         // Every run includes LinkedIn searches (jobs + HR posts) and other portals, each list taking turns
-        let li: Vec<&String> = p.searches.iter().filter(|q| q.to_lowercase().contains("linkedin")).collect();
-        let other: Vec<&String> = p.searches.iter().filter(|q| !q.to_lowercase().contains("linkedin")).collect();
+        let is_li = |q: &&String| q.to_lowercase().contains("linkedin");
+        let is_remote = |q: &&String| !q.to_lowercase().contains("linkedin") && q.to_lowercase().contains("remote");
+        let li: Vec<&String> = p.searches.iter().filter(is_li).collect();
+        let remote: Vec<&String> = p.searches.iter().filter(is_remote).collect();
+        let other: Vec<&String> = p.searches.iter().filter(|q| !is_li(q) && !is_remote(q)).collect();
         let mut queries: Vec<&String> = vec![];
         let li_n = if other.is_empty() { per_run } else if li.is_empty() { 0 } else { (per_run + 1) / 2 };
         for i in 0..li_n.min(li.len().max(1)) {
@@ -889,6 +899,10 @@ async fn main() -> Result<()> {
             if !other.is_empty() {
                 queries.push(other[(run_no * other_n.max(1) + i) % other.len()]);
             }
+        }
+        // Remote job sites: one extra search a day, in the 8 PM run
+        if slot == 3 && !remote.is_empty() {
+            queries.push(remote[now.ordinal() as usize % remote.len()]);
         }
         println!("Slot {slot}: {} web searches", queries.len());
         for q in queries {

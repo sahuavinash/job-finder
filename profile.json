@@ -28,7 +28,14 @@
     "site:hirist.tech .NET Core lead",
     "site:linkedin.com/posts #genaijobs OR #aijobs India hiring",
     "site:iimjobs.com OR site:cutshort.io .NET lead GenAI",
-    "bank GCC careers .NET Core lead GenAI Hyderabad"
+    "bank GCC careers .NET Core lead GenAI Hyderabad",
+    "site:wellfound.com remote .NET OR GenAI engineer India",
+    "site:turing.com/jobs remote .NET developer",
+    "site:uplers.com remote .NET lead developer",
+    "site:arc.dev remote senior .NET OR AI engineer",
+    "site:weworkremotely.com remote .NET OR LLM developer",
+    "site:himalayas.app remote .NET developer India",
+    "site:remoteok.com remote .NET OR LangChain"
   ],
   "searches_per_run": 2,
   "alert_feeds": [],
