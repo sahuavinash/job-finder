@@ -7,7 +7,7 @@
 //! 6. Save site/jobs.json for the dashboard
 
 use anyhow::{anyhow, Result};
-use chrono::{Datelike, Duration, Timelike, Utc};
+use chrono::{Datelike, Duration, NaiveDate, Timelike, Utc};
 use chrono_tz::Asia::Kolkata;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -41,6 +41,13 @@ struct Profile {
     min_score_for_cover_letter: i64,
     #[serde(default = "default_searches_per_run")]
     searches_per_run: usize,
+    /// Drop jobs posted more than this many days ago
+    #[serde(default = "default_max_post_age")]
+    max_post_age_days: i64,
+}
+
+fn default_max_post_age() -> i64 {
+    7
 }
 
 fn default_searches_per_run() -> usize {
@@ -97,6 +104,8 @@ struct Db {
     next_runs_ist: Vec<String>,
     #[serde(default)]
     ai_enabled: bool,
+    #[serde(default)]
+    max_post_age_days: i64,
     #[serde(default)]
     jobs: Vec<Job>,
     #[serde(default)]
@@ -433,13 +442,62 @@ fn push_job(out: &mut Vec<Job>, title: &str, company: &str, location: &str, url:
     });
 }
 
-async fn groq_search(g: &Groq, query: &str) -> Result<Vec<Job>> {
+/// How many days ago a job was posted, from "2026-12-08", "2026-12-08T10:00", "3 days ago",
+/// "2 weeks ago", "1 month ago", "30+ days ago", "today", "just posted"… None when unknown.
+fn post_age_days(posted: &str, today: NaiveDate) -> Option<i64> {
+    let t = posted.trim().to_lowercase();
+    if t.is_empty() {
+        return None;
+    }
+    if t.len() >= 10 {
+        if let Ok(d) = NaiveDate::parse_from_str(&t[..10], "%Y-%m-%d") {
+            return Some((today - d).num_days().max(0));
+        }
+    }
+    if ["today", "just now", "just posted", "few hours", "hours ago", "hour ago", "minutes ago", "active today"]
+        .iter()
+        .any(|w| t.contains(w))
+    {
+        return Some(0);
+    }
+    if t.contains("yesterday") {
+        return Some(1);
+    }
+    let re = Regex::new(r"(\d+)\s*\+?\s*(day|week|month|year)s?").unwrap();
+    if let Some(c) = re.captures(&t) {
+        let n: i64 = c[1].parse().unwrap_or(0);
+        return Some(match &c[2] {
+            "day" => n,
+            "week" => n * 7,
+            "month" => n * 30,
+            _ => n * 365,
+        });
+    }
+    if Regex::new(r"\b(a|one) (week|month|year) ago").unwrap().is_match(&t) {
+        return Some(if t.contains("week") { 7 } else if t.contains("month") { 30 } else { 365 });
+    }
+    None
+}
+
+/// Find a "posted 3 days ago" style phrase inside page text
+fn find_posted(text: &str) -> String {
+    Regex::new(r"(?i)(\d+\+?\s*(?:day|week|month|year)s?\s+ago|just posted|today|yesterday)")
+        .unwrap()
+        .find(text)
+        .map(|m| m.as_str().to_string())
+        .unwrap_or_default()
+}
+
+async fn groq_search(g: &Groq, query: &str, today: &str, max_age: i64) -> Result<Vec<Job>> {
     let system = "You find real, currently open job postings using web search. Search once or twice, then answer. \
+Today is TODAY. Only include jobs POSTED IN THE LAST MAXAGE DAYS; skip anything older or with no sign of being recent. \
 Only include jobs you actually found in the search results, with the exact URL of the job posting. Never invent jobs, links or emails. \
-Your final answer must be ONLY this JSON, with no other text: {\"jobs\":[{\"title\":\"\",\"company\":\"\",\"location\":\"\",\"url\":\"\",\"posted\":\"YYYY-MM-DD or empty\",\
+Your final answer must be ONLY this JSON, with no other text: {\"jobs\":[{\"title\":\"\",\"company\":\"\",\"location\":\"\",\"url\":\"\",\"posted\":\"posting date as YYYY-MM-DD, or the page's text like 3 days ago\",\
 \"salary\":\"if shown, else empty\",\"contact_email\":\"recruiter email only if it is written in the posting, else empty\",\
-\"summary\":\"required skills, tech stack, years of experience and domain (max 40 words)\"}]}";
-    let user = format!("Search the web and list up to 10 open job postings for: {query}");
+\"summary\":\"required skills, tech stack, years of experience and domain (max 40 words)\"}]}"
+        .replace("TODAY", today)
+        .replace("MAXAGE", &max_age.to_string());
+    let user = format!("Search the web and list up to 10 job postings from the last {max_age} days for: {query}");
     let messages = json!([{"role":"system","content":system},{"role":"user","content":user}]);
 
     let mut last = anyhow!("no search model available");
@@ -471,7 +529,7 @@ Your final answer must be ONLY this JSON, with no other text: {\"jobs\":[{\"titl
             for (title, url, snippet) in &reply.pages {
                 if looks_like_job_page(url) {
                     let title = title.split(" | ").next().unwrap_or(title);
-                    push_job(&mut out, title, "", "", url, "", "", "", snippet);
+                    push_job(&mut out, title, "", "", url, &find_posted(snippet), "", "", snippet);
                 }
             }
             if !out.is_empty() {
@@ -689,7 +747,7 @@ async fn main() -> Result<()> {
             .collect();
         println!("Slot {slot}: {} web searches", queries.len());
         for q in queries {
-            match groq_search(g, q).await {
+            match groq_search(g, q, &today, p.max_post_age_days).await {
                 Ok(jobs) => {
                     println!("  \"{q}\" → {} jobs", jobs.len());
                     found.extend(jobs);
@@ -704,6 +762,19 @@ async fn main() -> Result<()> {
     let rem = remotive(&http, &p).await;
     println!("Remotive: {} jobs", rem.len());
     found.extend(rem);
+
+    // Keep only recent postings. Relative dates ("3 days ago") become real dates for the dashboard.
+    let today_d = now.date_naive();
+    let before = found.len();
+    found.retain_mut(|j| match post_age_days(&j.posted, today_d) {
+        Some(age) if age > p.max_post_age_days => false,
+        Some(age) => {
+            j.posted = (today_d - Duration::days(age)).format("%Y-%m-%d").to_string();
+            true
+        }
+        None => true,
+    });
+    println!("Posted in the last {} days: {} of {} (older ones dropped)", p.max_post_age_days, found.len(), before);
 
     // 3. New vs already known (by link, then by title + company)
     let known_ids: HashMap<String, usize> = db.jobs.iter().enumerate().map(|(i, j)| (j.id.clone(), i)).collect();
@@ -767,7 +838,12 @@ async fn main() -> Result<()> {
     let new_count = fresh.len();
     db.jobs.extend(fresh);
     let cutoff = (now - Duration::days(p.keep_days)).format("%Y-%m-%d").to_string();
-    db.jobs.retain(|j| j.first_seen.is_empty() || j.first_seen >= cutoff);
+    let max_age = p.max_post_age_days;
+    db.jobs.retain(|j| {
+        (j.first_seen.is_empty() || j.first_seen >= cutoff)
+            && post_age_days(&j.posted, today_d).map_or(true, |a| a <= max_age)
+    });
+    db.max_post_age_days = max_age;
     db.jobs.sort_by(|a, b| b.first_seen.cmp(&a.first_seen).then(b.score.cmp(&a.score)));
     db.runs.push(RunLog {
         at: now.format("%Y-%m-%d %H:%M").to_string(),

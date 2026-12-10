@@ -38,7 +38,8 @@
   "remote_allowed_locations": ["india", "worldwide", "anywhere", "asia", "apac"],
 
   "searches_per_run": 2,
-  "keep_days": 30,
+  "max_post_age_days": 7,
+  "keep_days": 7,
   "max_ai_scores_per_run": 30,
   "max_cover_letters_per_run": 8,
   "min_score_for_cover_letter": 60

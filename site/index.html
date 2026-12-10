@@ -164,6 +164,16 @@ const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
 const color = (s) => (s >= 75 ? "#1f8a4c" : s >= 60 ? "#c98a00" : "#7a8394");
 const todayStr = () => new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+// Days since a YYYY-MM-DD date (null if unknown)
+const ageDays = (d) => {
+  if (!/^\d{4}-\d{2}-\d{2}/.test(d || "")) return null;
+  return Math.max(0, Math.round((Date.parse(todayStr()) - Date.parse(d.slice(0, 10))) / 86400000));
+};
+const postedText = (d) => {
+  const a = ageDays(d);
+  if (a === null) return d ? "posted " + d : "";
+  return a === 0 ? "posted today" : a === 1 ? "posted yesterday" : `posted ${a} days ago`;
+};
 
 let data = { jobs: [], runs: [] };
 let tab = "todo", source = "", selectedDate = "", tracker = {}, edits = {};
@@ -241,7 +251,7 @@ function renderList() {
       <div>
         <a class="title" href="${esc(j.url)}" target="_blank" rel="noreferrer">${esc(j.title)}</a>
         <div class="meta"><span class="src">${esc(j.source)}</span>${j.first_seen === todayStr() ? '<span class="new">NEW</span>' : ""}
-          ${esc(j.company)} · ${esc(j.location)}${j.salary ? " · " + esc(j.salary) : ""}${j.posted ? " · posted " + esc(j.posted) : ""}</div>
+          ${esc(j.company)} · ${esc(j.location)}${j.salary ? " · " + esc(j.salary) : ""}${j.posted ? " · " + esc(postedText(j.posted)) : ""}</div>
         <div class="reason">${j.ai ? "AI: " : ""}${esc(j.reason)}</div>
         ${j.missing && j.missing.length ? `<div class="missing">Missing: ${esc(j.missing.join(", "))}</div>` : ""}
         ${t && t.applied ? `<div class="missing" style="color:var(--green)">Applied on ${esc(t.applied)}</div>` : ""}
@@ -359,6 +369,9 @@ fetch("jobs.json", { cache: "no-store" })
   .then((r) => { if (!r.ok) throw new Error(); return r.json(); })
   .then((d) => {
     data = d;
+    // Show only jobs posted in the last N days (default 7). Jobs with no posting date are kept.
+    const maxAge = d.max_post_age_days || 7;
+    data.jobs = (d.jobs || []).filter((j) => { const a = ageDays(j.posted); return a === null || a <= maxAge; });
     const upd = d.updated_at ? new Date(d.updated_at).toLocaleString("en-IN", { timeZone: "Asia/Kolkata", dateStyle: "medium", timeStyle: "short" }) : "–";
     $("sub").textContent = `Updated ${upd} IST · auto-updates at ${(d.next_runs_ist || []).join(", ")} · ${d.ai_enabled ? "AI scoring + cover letters on" : "add GROQ_API_KEY for AI"}`;
     renderAll();

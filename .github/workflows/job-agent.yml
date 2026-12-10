@@ -101,7 +101,7 @@ jobs:
           PAGES_URL: ${{ needs.check.outputs.pages_url }}
 
       - uses: actions/configure-pages@v5
-        continue-on-error: true
+
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site

@@ -48,6 +48,11 @@ GitHub often runs cron jobs late or skips them. So the workflow checks **every h
 
 If GitHub drops one trigger, the next hour catches up. A skipped check takes a few seconds. **Run workflow** always runs, and counts as that slot's run.
 
+## Only recent jobs
+- `max_post_age_days` (default **7**) in `profile.json`: jobs posted earlier are dropped, both new ones and ones already on the dashboard. "3 days ago" style dates are turned into real dates.
+- `keep_days` (default **7**): jobs are removed 7 days after they were first found. Your Applied / Interview counts stay, because they're saved in your browser.
+- Jobs with no posting date are kept, because their age can't be checked.
+
 ## Dashboard filters
 - **Found on** shows only jobs first found on that date. **All dates** (the default) shows everything.
 - Clicking the **New today** card jumps to today's jobs.
