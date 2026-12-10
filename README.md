@@ -48,14 +48,42 @@ GitHub often runs cron jobs late or skips them. So the workflow checks **every h
 
 If GitHub drops one trigger, the next hour catches up. A skipped check takes a few seconds. **Run workflow** always runs, and counts as that slot's run.
 
+## Where jobs come from
+- **Job portals** (Groq web search): LinkedIn Jobs, Naukri, Foundit (Monster India), Indeed, Shine, TimesJobs, Instahyre, Glassdoor, Hirist, iimjobs, Cutshort and company career pages.
+- **HR / recruiter hiring posts on LinkedIn**: searches like `site:linkedin.com/posts #hiring .NET lead Hyderabad`, with hashtags #hiring, #hiringnow, #immediatejoiners, #jobopening, #dotnetjobs, #genaijobs. The recruiter's email is picked up when the post shows one.
+- **Google Alerts** (free, uses no AI tokens), see below.
+- **Remotive** remote jobs.
+
+The `searches` list alternates a portal search with a LinkedIn-post search, so every run covers both.
+
+LinkedIn **groups** and the logged-in **hashtag feed** need a LinkedIn login, so no tool can read them automatically. Public hiring posts that search engines index are found through the searches above.
+
+### Add Google Alerts (recommended)
+1. Go to https://www.google.com/alerts and type a search, e.g. `".NET" "technical lead" hiring Hyderabad`.
+2. **Show options** → How often: *As-it-happens* · Sources: *Automatic* · Region: *India* · **Deliver to: RSS feed** → **Create alert**.
+3. Click the RSS icon next to the alert and copy its address.
+4. Paste it into `profile.json`:
+   ```json
+   "alert_feeds": [
+     "https://www.google.com/alerts/feeds/1234567890/9876543210"
+   ],
+   ```
+Add as many alerts as you like. Good ones: `#hiring ".NET" Hyderabad`, `"GenAI engineer" hiring India`, `"LangChain" jobs Hyderabad`.
+
+(Google Jobs, the job box in Google search, has no free feed, so Google Alerts is the free way to get Google results.)
+
 ## Only recent jobs
-- `max_post_age_days` (default **7**) in `profile.json`: jobs posted earlier are dropped, both new ones and ones already on the dashboard. "3 days ago" style dates are turned into real dates.
-- `keep_days` (default **7**): jobs are removed 7 days after they were first found. Your Applied / Interview counts stay, because they're saved in your browser.
+- `max_post_age_days` (default **10**) in `profile.json`: jobs posted earlier are dropped, both new ones and ones already on the dashboard. "3 days ago" style dates are turned into real dates.
+- `keep_days` (default **10**): jobs are removed 10 days after they were first found. Your Applied / Interview counts stay, because they're saved in your browser.
 - Jobs with no posting date are kept, because their age can't be checked.
 
 ## Dashboard filters
-- **Found on** shows only jobs first found on that date. **All dates** (the default) shows everything.
-- Clicking the **New today** card jumps to today's jobs.
+- The dashboard opens on **Today**. Pick another date with **Posted on** (up to 10 days back), or click **Last 10 days** to see everything.
+- The date filter applies to **To apply** and **All**. The Shortlisted, Applied, Interview, Offer and Rejected tabs always show every job.
+- **Min score:** type a number or drag the slider. Your choice is remembered on that device. The starting value is `dashboard_min_score` in `profile.json`.
+- **Sort:** *Newest posted* (default) or *Best match*.
+- **Cards / Table:** the table view is a sortable grid. Click any column header (Posted, Score, Job title, Company, Location, Source, Status) to sort; click again to reverse.
+- Clicking the **Posted today** card jumps to today's jobs.
 
 ## Tracker data
 - Your statuses (Applied, Interview…) and edited letters are saved in the browser on each device.

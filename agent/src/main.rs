@@ -34,6 +34,12 @@ struct Profile {
     domain_bonus: Vec<String>,
     exclude: Vec<String>,
     remotive_searches: Vec<String>,
+    /// RSS / Atom feeds, e.g. Google Alerts set to "Deliver to: RSS feed"
+    #[serde(default)]
+    alert_feeds: Vec<String>,
+    /// Starting value of the dashboard's Min score slider
+    #[serde(default = "default_min_score")]
+    dashboard_min_score: i64,
     remote_allowed_locations: Vec<String>,
     keep_days: i64,
     max_ai_scores_per_run: usize,
@@ -44,6 +50,10 @@ struct Profile {
     /// Drop jobs posted more than this many days ago
     #[serde(default = "default_max_post_age")]
     max_post_age_days: i64,
+}
+
+fn default_min_score() -> i64 {
+    40
 }
 
 fn default_max_post_age() -> i64 {
@@ -107,6 +117,8 @@ struct Db {
     #[serde(default)]
     max_post_age_days: i64,
     #[serde(default)]
+    dashboard_min_score: i64,
+    #[serde(default)]
     jobs: Vec<Job>,
     #[serde(default)]
     runs: Vec<RunLog>,
@@ -129,11 +141,16 @@ fn job_id(url: &str) -> String {
 fn source_from_url(url: &str) -> String {
     let u = url.to_lowercase();
     let map = [
+        ("linkedin.com/posts", "LinkedIn post"),
+        ("linkedin.com/feed", "LinkedIn post"),
         ("linkedin.", "LinkedIn"),
         ("naukri.", "Naukri"),
         ("indeed.", "Indeed"),
         ("foundit.", "Foundit"),
-        ("monster", "Foundit"),
+        ("monster", "Foundit (Monster)"),
+        ("apna.co", "Apna"),
+        ("freshersworld", "Freshersworld"),
+        ("google.com/search", "Google Jobs"),
         ("instahyre.", "Instahyre"),
         ("glassdoor.", "Glassdoor"),
         ("hirist.", "Hirist"),
@@ -164,7 +181,8 @@ fn strip_html(s: &str) -> String {
         .replace("&quot;", "\"")
         .replace("&#39;", "'");
     let t = re.replace_all(&t, " ");
-    t.split_whitespace().collect::<Vec<_>>().join(" ")
+    let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+    Regex::new(r" ([:,.!?;])").unwrap().replace_all(&t, "$1").to_string()
 }
 
 /// Pull the first {...} JSON object out of a model reply (handles ```json fences and extra text)
@@ -413,7 +431,7 @@ async fn pause() {
 
 fn looks_like_job_page(url: &str) -> bool {
     let u = url.to_lowercase();
-    let job_sites = ["linkedin.com/jobs", "naukri.com", "indeed.", "foundit.", "instahyre.com", "glassdoor.", "hirist.", "iimjobs.", "cutshort.", "wellfound.", "greenhouse.io", "lever.co", "workday", "smartrecruiters", "ashbyhq"];
+    let job_sites = ["linkedin.com/jobs", "linkedin.com/posts", "linkedin.com/feed/update", "naukri.com", "monster", "shine.com", "timesjobs.", "apna.co", "indeed.", "foundit.", "instahyre.com", "glassdoor.", "hirist.", "iimjobs.", "cutshort.", "wellfound.", "greenhouse.io", "lever.co", "workday", "smartrecruiters", "ashbyhq"];
     job_sites.iter().any(|s| u.contains(s)) || u.contains("/job") || u.contains("career")
 }
 
@@ -492,6 +510,8 @@ async fn groq_search(g: &Groq, query: &str, today: &str, max_age: i64) -> Result
     let system = "You find real, currently open job postings using web search. Search once or twice, then answer. \
 Today is TODAY. Only include jobs POSTED IN THE LAST MAXAGE DAYS; skip anything older or with no sign of being recent. \
 Only include jobs you actually found in the search results, with the exact URL of the job posting. Never invent jobs, links or emails. \
+Results can be job pages on portals OR hiring posts by HR / recruiters (for example LinkedIn posts with #hiring). \
+For a hiring post: title = the role being hired, company = the hiring company, url = the post's URL, contact_email = the email written in the post. \
 Your final answer must be ONLY this JSON, with no other text: {\"jobs\":[{\"title\":\"\",\"company\":\"\",\"location\":\"\",\"url\":\"\",\"posted\":\"posting date as YYYY-MM-DD, or the page's text like 3 days ago\",\
 \"salary\":\"if shown, else empty\",\"contact_email\":\"recruiter email only if it is written in the posting, else empty\",\
 \"summary\":\"required skills, tech stack, years of experience and domain (max 40 words)\"}]}"
@@ -545,6 +565,80 @@ Your final answer must be ONLY this JSON, with no other text: {\"jobs\":[{\"titl
         return Ok(out);
     }
     Err(last)
+}
+
+fn pct_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(if b[i] == b'+' { b' ' } else { b[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn xml_tag(block: &str, tag: &str) -> String {
+    let re = Regex::new(&format!(r"(?s)<{tag}[^>]*>(.*?)</{tag}>")).unwrap();
+    re.captures(block)
+        .map(|c| c[1].replace("<![CDATA[", "").replace("]]>", ""))
+        .unwrap_or_default()
+}
+
+/// RSS / Atom feeds (Google Alerts → "Deliver to: RSS feed", or any job RSS). Free, uses no AI tokens.
+async fn alert_feeds(http: &reqwest::Client, p: &Profile) -> Vec<Job> {
+    let mut out = vec![];
+    let item_re = Regex::new(r"(?s)<(item|entry)\b.*?</(item|entry)>").unwrap();
+    let href_re = Regex::new(r#"<link[^>]*href="([^"]+)""#).unwrap();
+    for feed in &p.alert_feeds {
+        let Ok(res) = http.get(feed).timeout(StdDuration::from_secs(30)).send().await else { continue };
+        let Ok(xml) = res.text().await else { continue };
+        let mut n = 0;
+        for m in item_re.find_iter(&xml) {
+            let block = m.as_str();
+            let title = strip_html(&strip_html(&xml_tag(block, "title")));
+            let mut link = strip_html(&xml_tag(block, "link"));
+            if link.is_empty() {
+                link = href_re.captures(block).map(|c| c[1].replace("&amp;", "&")).unwrap_or_default();
+            }
+            // Google Alerts wraps links: https://www.google.com/url?...&url=REAL&...
+            if link.contains("google.com/url") {
+                if let Some(u) = link.split(['?', '&']).find_map(|kv| kv.strip_prefix("url=")) {
+                    link = pct_decode(u);
+                }
+            }
+            let summary = strip_html(&strip_html(&{
+                let c = xml_tag(block, "description");
+                if c.is_empty() { xml_tag(block, "content") } else { c }
+            }));
+            let date_txt = [xml_tag(block, "pubDate"), xml_tag(block, "published"), xml_tag(block, "updated")]
+                .into_iter()
+                .find(|d| !d.trim().is_empty())
+                .unwrap_or_default();
+            let posted = chrono::DateTime::parse_from_rfc2822(date_txt.trim())
+                .or_else(|_| chrono::DateTime::parse_from_rfc3339(date_txt.trim()))
+                .map(|d| d.with_timezone(&Kolkata).format("%Y-%m-%d").to_string())
+                .unwrap_or_default();
+            let before = out.len();
+            push_job(&mut out, &title, "", "", &link, &posted, "", "", &summary);
+            if out.len() > before {
+                let j = out.last_mut().unwrap();
+                if j.source == "Company site" {
+                    j.source = "Google Alert".into();
+                }
+                n += 1;
+            }
+        }
+        println!("  feed → {n} items");
+    }
+    out
 }
 
 async fn remotive(http: &reqwest::Client, p: &Profile) -> Vec<Job> {
@@ -762,6 +856,11 @@ async fn main() -> Result<()> {
     let rem = remotive(&http, &p).await;
     println!("Remotive: {} jobs", rem.len());
     found.extend(rem);
+    if !p.alert_feeds.is_empty() {
+        let fe = alert_feeds(&http, &p).await;
+        println!("Alert feeds: {} items", fe.len());
+        found.extend(fe);
+    }
 
     // Keep only recent postings. Relative dates ("3 days ago") become real dates for the dashboard.
     let today_d = now.date_naive();
@@ -844,6 +943,7 @@ async fn main() -> Result<()> {
             && post_age_days(&j.posted, today_d).map_or(true, |a| a <= max_age)
     });
     db.max_post_age_days = max_age;
+    db.dashboard_min_score = p.dashboard_min_score;
     db.jobs.sort_by(|a, b| b.first_seen.cmp(&a.first_seen).then(b.score.cmp(&a.score)));
     db.runs.push(RunLog {
         at: now.format("%Y-%m-%d %H:%M").to_string(),

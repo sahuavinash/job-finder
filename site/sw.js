@@ -1,5 +1,5 @@
 // Service worker: app shell from cache, job list network-first (offline falls back to last saved list)
-const CACHE = "job-tracker-v4";
+const CACHE = "job-tracker-v6";
 const SHELL = ["./", "index.html", "manifest.webmanifest", "icons/icon-192.png", "icons/icon-512.png", "icons/icon.svg"];
 
 self.addEventListener("install", (e) => {

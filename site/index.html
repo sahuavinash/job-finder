@@ -87,7 +87,27 @@
   }
   .brandrow { display:flex; align-items:center; gap:12px; }
   .logo { border-radius:10px; flex:none; }
-  #allDates.on { background:var(--navy); color:#fff; border-color:var(--navy); }
+  #allDates.on, #today.on { background:var(--navy); color:#fff; border-color:var(--navy); }
+  #minv { width:64px; border:1px solid #cfd4dc; border-radius:8px; padding:6px 8px; font-size:14px; }
+  .view { display:inline-flex; border:1px solid var(--line); border-radius:8px; overflow:hidden; }
+  .view button { border:0; border-radius:0; padding:7px 12px; }
+  .view button.on { background:var(--navy); color:#fff; }
+  .tablewrap { background:#fff; border:1px solid var(--line); border-radius:12px; overflow:auto; }
+  table.grid { width:100%; border-collapse:collapse; font-size:14px; }
+  .grid th { position:sticky; top:0; background:#f8f9fb; text-align:left; font-size:12px; text-transform:uppercase; letter-spacing:.03em; color:var(--muted); padding:10px; border-bottom:1px solid var(--line); white-space:nowrap; cursor:pointer; user-select:none; }
+  .grid th[aria-sort] { color:var(--navy); }
+  .grid th[aria-sort="ascending"]::after { content:" ▲"; }
+  .grid th[aria-sort="descending"]::after { content:" ▼"; }
+  .grid th.nosort { cursor:default; }
+  .grid td { padding:9px 10px; border-bottom:1px solid var(--line); vertical-align:middle; }
+  .grid tr:last-child td { border-bottom:0; }
+  .grid tr:hover td { background:#f8faff; }
+  .grid .sc { display:inline-block; min-width:34px; text-align:center; color:#fff; font-weight:700; border-radius:6px; padding:3px 6px; }
+  .grid .tt { font-weight:600; color:var(--ink); text-decoration:none; }
+  .grid .tt:hover { text-decoration:underline; }
+  .grid .nowrap { white-space:nowrap; }
+  .grid select { padding:4px 6px; font-size:13px; }
+  .grid .btn, .grid button { padding:5px 10px; font-size:13px; }
 </style>
 </head>
 <body>
@@ -124,11 +144,15 @@
 
   <div class="tabs" id="tabs"></div>
   <div class="bar2">
-    <label>Found on <input type="date" id="jobDate" aria-label="Show jobs first found on this date"></label>
-    <button id="allDates" type="button" title="Show jobs from every date">All dates</button>
-    <label>Min score <b id="minv">40</b> <input type="range" id="min" min="0" max="100" step="5" value="40"></label>
+    <label>Posted on <input type="date" id="jobDate" aria-label="Show jobs posted on this date"></label>
+    <button id="today" type="button" title="Show jobs posted today">Today</button>
+    <button id="allDates" type="button" title="Show every job kept (last 10 days)">Last 10 days</button>
+    <label>Min score <input type="number" id="minv" min="0" max="100" step="1" value="40" aria-label="Minimum score"> <input type="range" id="min" min="0" max="100" step="1" value="40" aria-label="Minimum score slider"></label>
     <input type="text" id="q" placeholder="Search title, company, city…">
-    <label>Sort <select id="sort"><option value="score">Best match</option><option value="date">Newest</option></select></label>
+    <label>Sort <select id="sort"><option value="date">Newest posted</option><option value="score">Best match</option></select></label>
+    <div class="view" role="group" aria-label="View">
+      <button type="button" data-view="cards">Cards</button><button type="button" data-view="table">Table</button>
+    </div>
   </div>
 
   <div id="list"><div class="empty">Loading jobs…</div></div>
@@ -176,9 +200,13 @@ const postedText = (d) => {
 };
 
 let data = { jobs: [], runs: [] };
-let tab = "todo", source = "", selectedDate = "", tracker = {}, edits = {};
+let tab = "todo", source = "", selectedDate = todayStr(), tracker = {}, edits = {};
 // Empty date = all dates; otherwise only jobs first found on that day
-const jobsForSelectedDate = () => (selectedDate ? data.jobs.filter((j) => j.first_seen === selectedDate) : data.jobs);
+// A job's date = the day it was posted (falls back to the day the agent found it when the posting has no date)
+const jobDay = (j) => (/^\d{4}-\d{2}-\d{2}/.test(j.posted || "") ? j.posted.slice(0, 10) : j.first_seen || "");
+const jobsForSelectedDate = () => (selectedDate ? data.jobs.filter((j) => jobDay(j) === selectedDate) : data.jobs);
+// The date filter applies to "To apply" and "All". Shortlisted / Applied / Interview / Offer / Rejected always show every job.
+const jobsForTab = (t) => (t === "todo" || t === "all" ? jobsForSelectedDate() : data.jobs);
 try { tracker = JSON.parse(localStorage.getItem("tracker") || "{}"); } catch (e) {}
 try { edits = JSON.parse(localStorage.getItem("edits") || "{}"); } catch (e) {}
 const save = () => { try { localStorage.setItem("tracker", JSON.stringify(tracker)); localStorage.setItem("edits", JSON.stringify(edits)); } catch (e) {} };
@@ -201,7 +229,7 @@ function renderStats() {
   const appliedToday = tcount((t) => t.applied === todayStr());
   const items = [
     ["all", "Jobs found", jobs.length, "var(--navy)"],
-    ["today", "New today", data.jobs.filter((j) => j.first_seen === todayStr()).length, "var(--blue)"],
+    ["today", "Posted today", data.jobs.filter((j) => jobDay(j) === todayStr()).length, "var(--blue)"],
     ["todo", "Not applied", count((j) => ["New", "Shortlisted"].includes(statusOf(j))), "var(--amber)"],
     ["Applied", "Total applied", tcount((t) => !!t.applied), "var(--green)"],
     ["Applied", "Applied today", appliedToday, "var(--green)"],
@@ -234,16 +262,52 @@ function renderSources() {
 
 function renderTabs() {
   const jobs = jobsForSelectedDate();
-  $("tabs").innerHTML = TABS.map(([k, l]) => `<div class="tab ${tab === k ? "on" : ""}" data-tab="${k}">${l}<span>${jobs.filter((j) => inTab(j, k)).length}</span></div>`).join("");
+  $("tabs").innerHTML = TABS.map(([k, l]) => `<div class="tab ${tab === k ? "on" : ""}" data-tab="${k}">${l}<span>${jobsForTab(k).filter((j) => inTab(j, k)).length}</span></div>`).join("");
 }
+
+// ---------- Table (grid) view ----------
+let view = "cards", tSort = { key: "posted", dir: -1 };
+try { view = localStorage.getItem("jt-view") || "cards"; } catch (e) {}
+const COLS = [
+  ["posted", "Posted", (j) => jobDay(j)],
+  ["score", "Score", (j) => j.score],
+  ["title", "Job title", (j) => j.title.toLowerCase()],
+  ["company", "Company", (j) => (j.company || "").toLowerCase()],
+  ["location", "Location", (j) => (j.location || "").toLowerCase()],
+  ["source", "Source", (j) => j.source],
+  ["status", "Status", (j) => statusOf(j)],
+];
+function tableHtml(jobs) {
+  const col = COLS.find((c) => c[0] === tSort.key) || COLS[0];
+  const rows = [...jobs].sort((a, b) => {
+    const x = col[2](a), y = col[2](b);
+    return (x < y ? -1 : x > y ? 1 : 0) * tSort.dir || b.score - a.score;
+  });
+  const head = COLS.map(([k, label]) => `<th scope="col" data-sortcol="${k}"${k === tSort.key ? ` aria-sort="${tSort.dir > 0 ? "ascending" : "descending"}"` : ""}>${label}</th>`).join("");
+  const body = rows.map((j) => {
+    const s = statusOf(j), d = jobDay(j), a = ageDays(d);
+    return `<tr>
+      <td class="nowrap" title="${esc(d)}">${a === null ? "–" : a === 0 ? "Today" : a === 1 ? "Yesterday" : a + " days ago"}<br><small style="color:var(--muted)">${esc(d)}</small></td>
+      <td><span class="sc" style="background:${color(j.score)}" title="${j.ai ? "AI score" : "Keyword score"}">${j.score}</span></td>
+      <td><a class="tt" href="${esc(j.url)}" target="_blank" rel="noreferrer">${esc(j.title)}</a>${j.first_seen === todayStr() ? ' <span class="new">NEW</span>' : ""}</td>
+      <td>${esc(j.company)}</td>
+      <td>${esc(j.location)}</td>
+      <td><span class="src">${esc(j.source)}</span></td>
+      <td><select data-id="${esc(j.id)}" aria-label="Status for ${esc(j.title)}">${STATUSES.map((x) => `<option${x === s ? " selected" : ""}>${x}</option>`).join("")}</select></td>
+      <td class="nowrap"><button data-letter="${esc(j.id)}">Letter</button> <a class="btn primary" href="${esc(j.url)}" target="_blank" rel="noreferrer">Apply</a></td>
+    </tr>`;
+  }).join("");
+  return `<div class="tablewrap"><table class="grid"><thead><tr>${head}<th class="nosort">Actions</th></tr></thead><tbody>${body}</tbody></table></div>`;
+}
+const syncView = () => document.querySelectorAll("[data-view]").forEach((b) => b.classList.toggle("on", b.dataset.view === view));
 
 function renderList() {
   const min = +$("min").value, q = $("q").value.toLowerCase(), sort = $("sort").value;
-  $("minv").textContent = min;
-  let jobs = jobsForSelectedDate().filter((j) => inTab(j, tab) && (!source || j.source === source) && (tab !== "todo" && tab !== "all" ? true : j.score >= min) &&
+  let jobs = jobsForTab(tab).filter((j) => inTab(j, tab) && (!source || j.source === source) && (tab !== "todo" && tab !== "all" ? true : j.score >= min) &&
     (!q || `${j.title} ${j.company} ${j.location}`.toLowerCase().includes(q)));
-  jobs.sort(sort === "date" ? (a, b) => (b.first_seen || "").localeCompare(a.first_seen || "") || b.score - a.score : (a, b) => b.score - a.score);
+  jobs.sort(sort === "date" ? (a, b) => jobDay(b).localeCompare(jobDay(a)) || b.score - a.score : (a, b) => b.score - a.score || jobDay(b).localeCompare(jobDay(a)));
   if (!jobs.length) { $("list").innerHTML = `<div class="empty">No jobs here. Try another tab, a different source, or move the Min score slider left.</div>`; return; }
+  if (view === "table") { $("list").innerHTML = tableHtml(jobs); return; }
   $("list").innerHTML = jobs.map((j) => {
     const s = statusOf(j), t = tracker[j.id];
     return `<article class="job">
@@ -300,8 +364,29 @@ $("dClose").onclick = () => { $("dlg").close(); renderList(); };
 
 // ---------- Events ----------
 $("jobDate").max = todayStr();
-const syncDateBtn = () => $("allDates").classList.toggle("on", !selectedDate);
+$("jobDate").value = selectedDate;
+const syncDateBtn = () => {
+  $("allDates").classList.toggle("on", !selectedDate);
+  $("today").classList.toggle("on", selectedDate === todayStr());
+};
 syncDateBtn();
+$("today").addEventListener("click", () => {
+  selectedDate = todayStr();
+  $("jobDate").value = selectedDate;
+  source = "";
+  syncDateBtn();
+  renderAll();
+});
+// Min score: type a number or drag the slider; remembered on this device
+const setMin = (v, store) => {
+  v = Math.max(0, Math.min(100, Math.round(+v || 0)));
+  $("min").value = v; $("minv").value = v;
+  if (store) { try { localStorage.setItem("jt-min", v); } catch (e) {} }
+  renderList();
+};
+$("min").addEventListener("input", () => setMin($("min").value, true));
+$("minv").addEventListener("change", () => setMin($("minv").value, true));
+$("minv").addEventListener("keyup", (e) => { if (e.key === "Enter") setMin($("minv").value, true); });
 $("jobDate").addEventListener("change", () => {
   selectedDate = $("jobDate").value;
   source = "";
@@ -333,7 +418,14 @@ document.addEventListener("click", (e) => {
   }
   const ch = e.target.closest("[data-src]"); if (ch) { source = ch.dataset.src; renderSources(); renderList(); }
   const lt = e.target.closest("[data-letter]"); if (lt) openLetter(lt.dataset.letter);
+  const vw = e.target.closest("[data-view]"); if (vw) { view = vw.dataset.view; try { localStorage.setItem("jt-view", view); } catch (err) {} syncView(); renderList(); }
+  const th = e.target.closest("[data-sortcol]"); if (th) {
+    const k = th.dataset.sortcol;
+    tSort = tSort.key === k ? { key: k, dir: -tSort.dir } : { key: k, dir: k === "posted" || k === "score" ? -1 : 1 };
+    renderList();
+  }
 });
+syncView();
 $("list").addEventListener("change", (e) => {
   if (e.target.tagName !== "SELECT") return;
   const id = e.target.dataset.id, s = e.target.value, prev = tracker[id] || {};
@@ -341,7 +433,7 @@ $("list").addEventListener("change", (e) => {
   if (s === "New") delete tracker[id];
   save(); renderAll(); toast(`Marked as ${s}`);
 });
-["min", "q", "sort"].forEach((id) => $(id).addEventListener("input", renderList));
+["q", "sort"].forEach((id) => $(id).addEventListener("input", renderList));
 
 $("export").onclick = () => {
   const blob = new Blob([JSON.stringify({ tracker, edits, exported: new Date().toISOString() }, null, 1)], { type: "application/json" });
@@ -370,7 +462,14 @@ fetch("jobs.json", { cache: "no-store" })
   .then((d) => {
     data = d;
     // Show only jobs posted in the last N days (default 7). Jobs with no posting date are kept.
-    const maxAge = d.max_post_age_days || 7;
+    const maxAge = d.max_post_age_days || 10;
+    $("jobDate").min = new Date(Date.now() - maxAge * 86400000).toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+    $("allDates").textContent = `Last ${maxAge} days`;
+    $("allDates").title = `Show every job posted in the last ${maxAge} days`;
+    let savedMin = null;
+    try { savedMin = localStorage.getItem("jt-min"); } catch (e) {}
+    const startMin = savedMin !== null ? +savedMin : (d.dashboard_min_score ?? 40);
+    $("min").value = startMin; $("minv").value = startMin;
     data.jobs = (d.jobs || []).filter((j) => { const a = ageDays(j.posted); return a === null || a <= maxAge; });
     const upd = d.updated_at ? new Date(d.updated_at).toLocaleString("en-IN", { timeZone: "Asia/Kolkata", dateStyle: "medium", timeStyle: "short" }) : "–";
     $("sub").textContent = `Updated ${upd} IST · auto-updates at ${(d.next_runs_ist || []).join(", ")} · ${d.ai_enabled ? "AI scoring + cover letters on" : "add GROQ_API_KEY for AI"}`;
