@@ -1,9 +1,11 @@
 # Job Tracker – Rust Job Agent + Dashboard (PWA)
 
+> © 2026 Sandeep Miriyala. **All rights reserved.** Free to view, fork and run for your own personal job search. Selling it, or publishing it as a paid product or skill, is not allowed without permission. See [LICENSE](LICENSE).
+
 Four times a day (around 10 AM, 1 PM, 4 PM and 8 PM IST) a GitHub Action runs a **Rust** agent that:
 
 1. Uses **Groq web search** to find public job listings on **LinkedIn, Naukri, Indeed, Foundit, Instahyre, Glassdoor, Hirist** and company career pages, plus free **Remotive** remote jobs.
-2. Removes dead links and duplicates, and keeps history from earlier runs (30 days).
+2. Removes dead links, duplicates, irrelevant and old postings (older than 10 days), and keeps history from earlier runs.
 3. Scores every new job against your profile (keywords + Groq AI) with a reason and missing skills.
 4. Writes a **cover letter / application email** for the best new jobs (score 60+), and picks up a **recruiter email** when the posting shows one.
 5. Publishes your dashboard to GitHub Pages.
@@ -28,7 +30,8 @@ You apply yourself – the agent never logs in to any site or applies for you.
 |---|---|
 | `agent/src/main.rs` | The Rust agent (search, link check, scoring, cover letters, history) |
 | `agent/Cargo.toml` | Rust dependencies |
-| `profile.json` | **Your settings** – name, email, phone, summary, search lines, skills, limits |
+| `profile.json` | **Your settings** – name, email, summary, search lines, skills, limits. `phone` is optional; leave it out to keep your number off the public dashboard |
+| `.github/workflows/fork-report.yml` | Daily email listing who forked or starred the repo (needs `GMAIL_USER` and `GMAIL_APP_PASSWORD` secrets) |
 | `site/index.html` | Dashboard (tracker, charts, cover letters) |
 | `site/sw.js`, `site/manifest.webmanifest`, `site/icons/` | PWA (install + offline) |
 | `.github/workflows/job-agent.yml` | Hourly check → runs the agent once per time slot, then deploys |
@@ -101,6 +104,11 @@ Add as many alerts as you like. Good ones:
 - Your statuses (Applied, Interview…) and edited letters are saved in the browser on each device.
 - Use **Backup** to download them and **Restore** on another device.
 
+## Privacy
+- Your dashboard and its `jobs.json` are **public web pages**, and they include the cover letters.
+- Leave `phone` out of `profile.json` (the default). Cover letters then end with your name and email only. Each run also removes any phone number found in saved cover letters.
+- Add your phone number by hand when you send an application.
+
 ## Good to know
 - One day uses about 8 web searches. When `gpt-oss-120b` reaches its daily limit the agent switches to `gpt-oss-20b`; scoring and letters run on Qwen to save search tokens. If every model hits a limit, the run continues with keyword scores.
 - AI web search can occasionally return an old or filled posting. Dead links are removed automatically, but check the job page before applying.
@@ -110,3 +118,6 @@ Add as many alerts as you like. Good ones:
 
 
 Icons: YuktAI brand mark.
+
+---
+© 2026 Sandeep Miriyala · All rights reserved · [LICENSE](LICENSE)

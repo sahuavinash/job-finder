@@ -23,6 +23,8 @@ use std::time::Duration as StdDuration;
 struct Profile {
     name: String,
     email: String,
+    /// Optional. Left empty, no phone number appears in cover letters (they're public on the dashboard).
+    #[serde(default)]
     phone: String,
     experience_years: f32,
     summary: String,
@@ -208,6 +210,18 @@ fn parse_json_loose(text: &str) -> Option<Value> {
         return None;
     }
     serde_json::from_str(&t[start..=end]).ok()
+}
+
+/// Removes Indian mobile numbers (e.g. "+91 90000 12345", "Phone: 9000012345") from text
+fn scrub_phone(text: &str) -> String {
+    let phone_re = Regex::new(r"(?i)(phone|mobile|mob|ph|tel)?\s*[:.-]?\s*(\+?91[\s-]*)?\b[6-9]\d{4}[\s-]?\d{5}\b").unwrap();
+    if !phone_re.is_match(text) {
+        return text.to_string();
+    }
+    let t = phone_re.replace_all(text, "").to_string();
+    let t = Regex::new(r"\|\s*\|").unwrap().replace_all(&t, "|").to_string();
+    let t = Regex::new(r",\s*,").unwrap().replace_all(&t, ",").to_string();
+    Regex::new(r"(?m)^[\s,|\-]+$\n?").unwrap().replace_all(&t, "").trim().to_string()
 }
 
 fn has_word(text: &str, word: &str) -> bool {
@@ -756,14 +770,14 @@ Reply ONLY with JSON: {{\"score\": number, \"reason\": \"one short sentence\", \
 }
 
 async fn cover_letter(g: &Groq, p: &Profile, j: &mut Job) {
+    let contact = if p.phone.trim().is_empty() { p.email.clone() } else { format!("{}, {}", p.phone, p.email) };
+    let sign_off = if p.phone.trim().is_empty() { "name and email (no phone number)" } else { "name, phone and email" };
     let prompt = format!(
         "Write a short job application email for this candidate. Use only facts from the candidate profile; do not invent experience.\n\
-Candidate: {name}, {phone}, {email}\nProfile: {summary}\n\nJob: {title} at {company} ({location})\nJob details: {details}\n\n\
-Rules: 120-170 words, warm and professional, mention 2-3 skills that match the job, end with the candidate's name, phone and email.\n\
+Candidate: {name}, {contact}\nProfile: {summary}\n\nJob: {title} at {company} ({location})\nJob details: {details}\n\n\
+Rules: 120-170 words, warm and professional, mention 2-3 skills that match the job, end with the candidate's {sign_off}.\n\
 Reply ONLY with JSON: {{\"subject\": \"email subject line\", \"letter\": \"the email body\"}}",
         name = p.name,
-        phone = p.phone,
-        email = p.email,
         summary = p.summary,
         title = j.title,
         company = j.company,
@@ -1031,6 +1045,20 @@ async fn main() -> Result<()> {
             j.posted = (today_d - Duration::days(age)).format("%Y-%m-%d").to_string();
         }
     }
+    // Cover letters are public on the dashboard: with no phone in profile.json, make sure none appears in any letter
+    if p.phone.trim().is_empty() {
+        let mut cleaned = 0;
+        for j in db.jobs.iter_mut() {
+            let c = scrub_phone(&j.cover_letter);
+            if c != j.cover_letter {
+                j.cover_letter = c;
+                cleaned += 1;
+            }
+        }
+        if cleaned > 0 {
+            println!("Removed phone numbers from {cleaned} cover letters");
+        }
+    }
     db.max_post_age_days = max_age;
     db.dashboard_min_score = p.dashboard_min_score;
     db.jobs.sort_by(|a, b| b.first_seen.cmp(&a.first_seen).then(b.score.cmp(&a.score)));
@@ -1079,6 +1107,13 @@ mod tests {
         assert_eq!(post_age_days("3 days ago", today), Some(3));
         assert_eq!(post_age_days("30+ days ago", today), Some(30));
         assert_eq!(post_age_days("", today), None);
+    }
+    #[test]
+    fn phone_scrub() {
+        assert_eq!(scrub_phone("Regards,\nSandeep\n+91 9000012345\nme@x.com"), "Regards,\nSandeep\nme@x.com");
+        assert_eq!(scrub_phone("Sandeep | Phone: +91 90000 12345 | me@x.com"), "Sandeep | me@x.com");
+        assert_eq!(scrub_phone("Sandeep, 9000012345, me@x.com"), "Sandeep, me@x.com");
+        assert_eq!(scrub_phone("10+ years, 2026 budget 500000"), "10+ years, 2026 budget 500000");
     }
     #[test]
     fn titles() {

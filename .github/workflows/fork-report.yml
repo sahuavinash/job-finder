@@ -1,0 +1,116 @@
+name: Fork & Star Report
+
+# Every morning at about 8:47 AM IST, emails you who forked or starred the repo.
+# Email is sent only when someone new forked/starred in the last 24 hours,
+# or when you click "Run workflow" (always sends a full report).
+#
+# Secrets needed (Settings → Secrets and variables → Actions):
+#   GMAIL_USER          your Gmail address, e.g. vanisandeep@gmail.com
+#   GMAIL_APP_PASSWORD  a 16-letter Gmail App Password (not your normal password)
+#   REPORT_TO           optional – where to send; defaults to GMAIL_USER
+on:
+  schedule:
+    - cron: "17 3 * * *"   # 03:17 UTC = 08:47 AM IST
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Collect forks and stars
+        id: data
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          SINCE=$(date -u -d '24 hours ago' +%FT%TZ)
+          # login, fork url, forked at, last push
+          gh api "repos/$REPO/forks?per_page=100" --paginate \
+            --jq '.[] | [.owner.login, .html_url, .created_at, .pushed_at] | @tsv' > forks.tsv || true
+          # login, starred at
+          gh api -H "Accept: application/vnd.github.star+json" "repos/$REPO/stargazers?per_page=100" --paginate \
+            --jq '.[] | [.user.login, .starred_at] | @tsv' > stars.tsv || true
+
+          FORKS=$(grep -c . forks.tsv || true)
+          STARS=$(grep -c . stars.tsv || true)
+          NEW_FORKS=$(awk -F'\t' -v s="$SINCE" '$3 >= s' forks.tsv | grep -c . || true)
+          NEW_STARS=$(awk -F'\t' -v s="$SINCE" '$2 >= s' stars.tsv | grep -c . || true)
+          echo "Forks: $FORKS (new $NEW_FORKS)  Stars: $STARS (new $NEW_STARS)"
+
+          ist() { TZ=Asia/Kolkata date -d "$1" '+%d-%b-%Y %I:%M %p'; }
+          NEW_BADGE='<span style="background:#0053ED;color:#fff;border-radius:4px;padding:1px 6px;font-size:11px">NEW</span>'
+          TD='style="padding:8px 10px;border-bottom:1px solid #e5e7eb"'
+          TDD='style="padding:8px 10px;border-bottom:1px solid #e5e7eb;white-space:nowrap"'
+          TH='style="padding:8px 10px;text-align:left;background:#f3f4f6;font-size:12px;color:#555"'
+
+          {
+            echo "<div style=\"font-family:Arial,sans-serif;font-size:14px;color:#111\">"
+            echo "<h2 style=\"color:#000633;margin:0 0 4px\">job-finder: forks &amp; stars</h2>"
+            echo "<p style=\"margin:0 0 16px;color:#555\">$(TZ=Asia/Kolkata date '+%A, %d %B %Y') · <a href=\"https://github.com/$REPO\">$REPO</a></p>"
+            echo "<p><b>🍴 $FORKS forks</b> ($NEW_FORKS new) &nbsp; · &nbsp; <b>⭐ $STARS stars</b> ($NEW_STARS new)</p>"
+
+            echo "<h3 style=\"color:#000633\">Forks</h3>"
+            if [ "$FORKS" -gt 0 ]; then
+              echo "<table style=\"border-collapse:collapse\"><tr><th $TH>User</th><th $TH>Forked on</th><th $TH>Last updated</th><th $TH>Changed?</th></tr>"
+              sort -t$'\t' -k3,3r forks.tsv | while IFS=$'\t' read -r user url created pushed; do
+                badge=""; [[ "$created" > "$SINCE" ]] && badge=" $NEW_BADGE"
+                changed="No"; [[ "$pushed" > "$created" ]] && changed="<b>Yes</b> – <a href=\"$url/commits\">see changes</a>"
+                echo "<tr><td $TD><a href=\"https://github.com/$user\"><b>$user</b></a>$badge<br><a href=\"$url\" style=\"font-size:12px\">$url</a></td><td $TDD>$(ist "$created")</td><td $TDD>$(ist "$pushed")</td><td $TD>$changed</td></tr>"
+              done
+              echo "</table>"
+            else
+              echo "<p>No forks yet.</p>"
+            fi
+
+            echo "<h3 style=\"color:#000633\">Stars</h3>"
+            if [ "$STARS" -gt 0 ]; then
+              echo "<table style=\"border-collapse:collapse\"><tr><th $TH>User</th><th $TH>Starred on</th></tr>"
+              sort -t$'\t' -k2,2r stars.tsv | while IFS=$'\t' read -r user at; do
+                badge=""; [[ "$at" > "$SINCE" ]] && badge=" $NEW_BADGE"
+                echo "<tr><td $TD><a href=\"https://github.com/$user\"><b>$user</b></a>$badge</td><td $TDD>$(ist "$at")</td></tr>"
+              done
+              echo "</table>"
+            else
+              echo "<p>No stars yet.</p>"
+            fi
+            echo "<p style=\"color:#888;font-size:12px;margin-top:20px\">Sent by the Fork &amp; Star Report workflow. Run it any time from the Actions tab.</p></div>"
+          } > report.html
+
+          SEND=false
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ "$NEW_FORKS" -gt 0 ] || [ "$NEW_STARS" -gt 0 ]; then SEND=true; fi
+          echo "send=$SEND" >> "$GITHUB_OUTPUT"
+          echo "subject=job-finder: $FORKS forks (+$NEW_FORKS), $STARS stars (+$NEW_STARS)" >> "$GITHUB_OUTPUT"
+
+      - name: Email the report
+        if: steps.data.outputs.send == 'true'
+        env:
+          GMAIL_USER: ${{ secrets.GMAIL_USER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          REPORT_TO: ${{ secrets.REPORT_TO }}
+          SUBJECT: ${{ steps.data.outputs.subject }}
+        run: |
+          if [ -z "$GMAIL_USER" ] || [ -z "$GMAIL_APP_PASSWORD" ]; then
+            echo "::error::Add GMAIL_USER and GMAIL_APP_PASSWORD in Settings → Secrets and variables → Actions"
+            exit 1
+          fi
+          TO="${REPORT_TO:-$GMAIL_USER}"
+          {
+            echo "From: Job Finder <$GMAIL_USER>"
+            echo "To: $TO"
+            echo "Subject: $SUBJECT"
+            echo "MIME-Version: 1.0"
+            echo "Content-Type: text/html; charset=UTF-8"
+            echo
+            cat report.html
+          } > mail.txt
+          curl --silent --show-error --ssl-reqd --url "smtps://smtp.gmail.com:465" \
+            --user "$GMAIL_USER:$GMAIL_APP_PASSWORD" \
+            --mail-from "$GMAIL_USER" --mail-rcpt "$TO" --upload-file mail.txt
+          echo "Report emailed to $TO"
+
+      - name: Nothing new today
+        if: steps.data.outputs.send != 'true'
+        run: echo "No new forks or stars in the last 24 hours – no email sent."
