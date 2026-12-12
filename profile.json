@@ -44,8 +44,6 @@
   "good_locations": ["hyderabad", "bangalore", "bengaluru", "remote", "india"],
   "domain_bonus": ["bank", "bfsi", "fintech", "financial", "insurance", "compliance"],
   "exclude": ["fresher", "internship", "trainee", "sales executive", "telecaller", "data entry", "0-1 years", "0-2 years"],
-  "remotive_searches": [".net", "langchain"],
-  "remote_allowed_locations": ["india", "worldwide", "anywhere", "asia", "apac"],
   "max_post_age_days": 10,
   "keep_days": 10,
   "dashboard_min_score": 40,

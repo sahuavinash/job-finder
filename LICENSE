@@ -1,23 +1,26 @@
-Copyright (c) 2026 Sandeep Miriyala. All rights reserved.
+Creative Commons Attribution-NonCommercial 4.0 International
 
-This repository ("job-finder", including its source code, dashboard, prompts,
-icons and documentation) is published for viewing and personal use only.
+Copyright (c) 2026 Sandeep Miriyala
 
-You MAY:
-  - View the code on GitHub and fork it using GitHub's fork feature.
-  - Run your own copy for your own, personal, non-commercial job search.
+This work is licensed under the Creative Commons Attribution-NonCommercial
+4.0 International License.
 
-You may NOT, without written permission from the copyright holder:
-  - Sell, resell, sublicense or rent this software or any modified version of it.
-  - Publish it, or any part of it, as a paid product, skill, plugin, template,
-    course or service (including on AI skill or agent marketplaces).
-  - Remove or change this notice.
+You are free to:
+- Share: copy and redistribute the material in any medium or format.
+- Adapt: remix, transform, and build upon the material.
 
-The YuktAI icons are the copyright holder's brand marks and may not be used
-to identify any other product.
+Under the following terms:
+- Attribution: give appropriate credit, provide a link to the license, and
+  indicate if changes were made. You may do so in any reasonable manner,
+  but not in any way that suggests the licensor endorses you or your use.
+- NonCommercial: you may not use the material for commercial purposes.
+- No additional restrictions: you may not apply legal terms or technological
+  measures that legally restrict others from doing anything the license permits.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED. IN NO EVENT SHALL THE COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM,
-DAMAGES OR OTHER LIABILITY ARISING FROM THE USE OF THE SOFTWARE.
+This summary is not a substitute for the license. The complete legal terms
+are available at:
+https://creativecommons.org/licenses/by-nc/4.0/legalcode
 
-For commercial use or licensing, contact: https://github.com/sandeep-miriyala
+Creative Commons is not a party to this license. To the extent permitted by
+applicable law, the work is provided "as is" and the licensor offers no
+warranty and disclaims liability arising from use of the work.

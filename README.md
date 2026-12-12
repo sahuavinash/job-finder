@@ -1,11 +1,11 @@
 # Job Tracker – Rust Job Agent + Dashboard (PWA)
 
-> © 2026 Sandeep Miriyala. **All rights reserved.** Free to view, fork and run for your own personal job search. Selling it, or publishing it as a paid product or skill, is not allowed without permission. See [LICENSE](LICENSE).
+> © 2026 Sandeep Miriyala. Licensed under [Creative Commons Attribution-NonCommercial 4.0 International](LICENSE). Commercial use requires separate permission.
 
 Four times a day (around 10 AM, 1 PM, 4 PM and 8 PM IST) a GitHub Action runs a **Rust** agent that:
 
-1. Uses **Groq web search** to find public job listings on **LinkedIn, Naukri, Indeed, Foundit, Instahyre, Glassdoor, Hirist** and company career pages, plus free **Remotive** remote jobs.
-2. Removes dead links, duplicates, irrelevant and old postings (older than 10 days), and keeps history from earlier runs.
+1. Uses **Groq web search** to find publicly indexed job listings on **LinkedIn, Naukri, Indeed, Foundit, Instahyre, Glassdoor, Hirist**, remote job sites and company career pages. It does not call job-board APIs or fetch job-board pages directly.
+2. Removes duplicates, irrelevant and old postings (older than 10 days), and keeps history from earlier runs.
 3. Scores every new job against your profile (keywords + Groq AI) with a reason and missing skills.
 4. Writes a **cover letter / application email** for the best new jobs (score 60+), and picks up a **recruiter email** when the posting shows one.
 5. Publishes your dashboard to GitHub Pages.
@@ -55,8 +55,7 @@ If GitHub drops one trigger, the next hour catches up. A skipped check takes a f
 - **Job portals** (Groq web search): LinkedIn Jobs, Naukri, Foundit (Monster India), Indeed, Shine, TimesJobs, Instahyre, Glassdoor, Hirist, iimjobs, Cutshort and company career pages.
 - **HR / recruiter hiring posts on LinkedIn**: searches like `site:linkedin.com/posts #hiring .NET lead Hyderabad`, with hashtags #hiring, #hiringnow, #immediatejoiners, #jobopening, #dotnetjobs, #genaijobs. The recruiter's email is picked up when the post shows one.
 - **Google Alerts** (free, uses no AI tokens), see below.
-- **Remote job sites** (open to India): Wellfound, Turing, Uplers, Arc.dev, We Work Remotely, Himalayas and RemoteOK. One of these is searched each day in the 8 PM run, as a third search. Any search line containing `remote` (and not `linkedin`) goes into this group.
-- **Remotive** remote jobs (free API, every run).
+- **Remote job sites** (open to India): Wellfound, Turing, Uplers, Arc.dev, We Work Remotely, Himalayas and RemoteOK. These are found through public web search only; one is searched each day in the 8 PM run, as a third search. Any search line containing `remote` (and not `linkedin`) goes into this group.
 
 **Every run includes a LinkedIn search** (LinkedIn Jobs or HR hiring posts) plus one other portal. Lines containing `linkedin` take turns on their own, and the other portals take turns separately.
 
@@ -120,4 +119,4 @@ Add as many alerts as you like. Good ones:
 Icons: YuktAI brand mark.
 
 ---
-© 2026 Sandeep Miriyala · All rights reserved · [LICENSE](LICENSE)
+© 2026 Sandeep Miriyala · [CC BY-NC 4.0](LICENSE)

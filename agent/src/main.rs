@@ -1,10 +1,9 @@
 //! Job Agent (Rust)
-//! 1. Groq web search across LinkedIn, Naukri, Indeed, Foundit, Instahyre, Glassdoor, Hirist and company sites
-//! 2. Free Remotive remote jobs
-//! 3. Merge with the previous run (from your live GitHub Pages site), drop dead links and old jobs
-//! 4. Score new jobs against your profile (keywords + Groq AI)
-//! 5. Write cover letters for the best new jobs
-//! 6. Save site/jobs.json for the dashboard
+//! 1. Groq web search across public job listings and company sites
+//! 2. Merge with the previous run (from your live GitHub Pages site) and drop old jobs
+//! 3. Score new jobs against your profile (keywords + Groq AI)
+//! 4. Write cover letters for the best new jobs
+//! 5. Save site/jobs.json for the dashboard
 
 use anyhow::{anyhow, Result};
 use chrono::{Datelike, Duration, NaiveDate, Timelike, Utc};
@@ -35,7 +34,6 @@ struct Profile {
     good_locations: Vec<String>,
     domain_bonus: Vec<String>,
     exclude: Vec<String>,
-    remotive_searches: Vec<String>,
     /// RSS / Atom feeds, e.g. Google Alerts set to "Deliver to: RSS feed"
     #[serde(default)]
     alert_feeds: Vec<String>,
@@ -45,7 +43,6 @@ struct Profile {
     /// Drop jobs whose title/summary mention none of core_skills or ai_skills
     #[serde(default = "default_true")]
     require_skill_match: bool,
-    remote_allowed_locations: Vec<String>,
     keep_days: i64,
     max_ai_scores_per_run: usize,
     max_cover_letters_per_run: usize,
@@ -174,7 +171,6 @@ fn source_from_url(url: &str) -> String {
         ("iimjobs.", "iimjobs"),
         ("shine.", "Shine"),
         ("timesjobs.", "TimesJobs"),
-        ("remotive.", "Remotive"),
         ("greenhouse.io", "Company site"),
         ("lever.co", "Company site"),
         ("workday", "Company site"),
@@ -700,51 +696,6 @@ async fn alert_feeds(http: &reqwest::Client, p: &Profile) -> Vec<Job> {
     out
 }
 
-async fn remotive(http: &reqwest::Client, p: &Profile) -> Vec<Job> {
-    let base = env("REMOTIVE_URL").unwrap_or_else(|| "https://remotive.com/api/remote-jobs".into());
-    let mut out = vec![];
-    for q in &p.remotive_searches {
-        let res = http
-            .get(&base)
-            .query(&[("search", q.as_str()), ("limit", "50")])
-            .timeout(StdDuration::from_secs(30))
-            .send()
-            .await;
-        let Ok(res) = res else { continue };
-        let Ok(v) = res.json::<Value>().await else { continue };
-        for j in v["jobs"].as_array().cloned().unwrap_or_default() {
-            let loc = j["candidate_required_location"].as_str().unwrap_or("").to_lowercase();
-            if !p.remote_allowed_locations.iter().any(|l| loc.contains(l.as_str())) {
-                continue;
-            }
-            let url = j["url"].as_str().unwrap_or("").to_string();
-            let desc = strip_html(j["description"].as_str().unwrap_or(""));
-            out.push(Job {
-                id: job_id(&url),
-                source: "Remotive".into(),
-                title: j["title"].as_str().unwrap_or("").to_string(),
-                company: j["company_name"].as_str().unwrap_or("").to_string(),
-                location: format!("Remote ({})", j["candidate_required_location"].as_str().unwrap_or("")),
-                posted: j["publication_date"].as_str().unwrap_or("").chars().take(10).collect(),
-                salary: j["salary"].as_str().unwrap_or("").to_string(),
-                recruiter_email: find_email(&desc),
-                summary: desc.chars().take(1500).collect(),
-                url,
-                ..Default::default()
-            });
-        }
-    }
-    out
-}
-
-/// Drop links that are clearly dead (404/410, or the site doesn't exist). Bot-blocked pages (403/999) are kept.
-async fn link_alive(http: &reqwest::Client, url: &str) -> bool {
-    match http.get(url).timeout(StdDuration::from_secs(10)).send().await {
-        Ok(r) => !matches!(r.status().as_u16(), 404 | 410),
-        Err(e) => e.is_timeout(),
-    }
-}
-
 async fn ai_score(g: &Groq, p: &Profile, j: &mut Job) {
     let prompt = format!(
         "You are a recruiter. Score how well this job fits the candidate (0-100).\nCandidate: {}\nJob title: {}\nCompany: {}\nLocation: {}\nDetails: {}\n\
@@ -932,9 +883,6 @@ async fn main() -> Result<()> {
     } else {
         println!("GROQ_API_KEY missing – web search skipped");
     }
-    let rem = remotive(&http, &p).await;
-    println!("Remotive: {} jobs", rem.len());
-    found.extend(rem);
     if !p.alert_feeds.is_empty() {
         let fe = alert_feeds(&http, &p).await;
         println!("Alert feeds: {} items", fe.len());
@@ -988,12 +936,7 @@ async fn main() -> Result<()> {
         }
     }
 
-    // 4. Remove dead links among new jobs
-    let checks = futures_join(fresh.iter().map(|j| link_alive(&http, &j.url)).collect()).await;
-    let mut fresh: Vec<Job> = fresh.into_iter().zip(checks).filter(|(_, ok)| *ok).map(|(j, _)| j).collect();
-    println!("New jobs with working links: {}", fresh.len());
-
-    // 5. Score new jobs
+    // 4. Score new jobs without requesting job-board pages directly.
     for j in fresh.iter_mut() {
         keyword_score(&p, j);
         j.first_seen = today.clone();
@@ -1006,7 +949,7 @@ async fn main() -> Result<()> {
             pause().await;
         }
         fresh.sort_by(|a, b| b.score.cmp(&a.score));
-        // 6. Cover letters for the best new jobs
+        // 5. Cover letters for the best new jobs
         let mut letters = 0;
         for j in fresh.iter_mut() {
             if letters >= p.max_cover_letters_per_run || j.score < p.min_score_for_cover_letter {
@@ -1080,17 +1023,6 @@ async fn main() -> Result<()> {
     std::fs::write(&out_path, serde_json::to_string_pretty(&db)?)?;
     println!("Saved {} jobs ({} new this run) to {}", db.jobs.len(), new_count, out_path);
     Ok(())
-}
-
-/// Run link checks concurrently (10 at a time)
-async fn futures_join<F: std::future::Future<Output = bool>>(futs: Vec<F>) -> Vec<bool> {
-    let mut results = Vec::with_capacity(futs.len());
-    let mut iter = futs.into_iter().peekable();
-    while iter.peek().is_some() {
-        let batch: Vec<F> = iter.by_ref().take(10).collect();
-        results.extend(futures::future::join_all(batch).await);
-    }
-    results
 }
 
 #[cfg(test)]
