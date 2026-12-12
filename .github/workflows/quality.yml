@@ -1,0 +1,47 @@
+name: Rust quality and security
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            agent/target
+          key: rust-quality-${{ runner.os }}-${{ hashFiles('agent/Cargo.lock') }}
+      - run: cargo fmt --manifest-path agent/Cargo.toml -- --check
+      - run: cargo test --locked --manifest-path agent/Cargo.toml
+      - run: cargo clippy --all-targets --locked --manifest-path agent/Cargo.toml -- -D warnings
+
+  dependency-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/.crates.toml
+            ~/.cargo/.crates2.json
+          key: cargo-audit-${{ runner.os }}-0.23.0
+      - run: cargo install cargo-audit --locked --version 0.23.0
+      - run: cargo audit --file agent/Cargo.lock

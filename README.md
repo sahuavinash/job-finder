@@ -28,13 +28,14 @@ You apply yourself – the agent never logs in to any site or applies for you.
 
 | Path | What it is |
 |---|---|
-| `agent/src/main.rs` | The Rust agent (search, link check, scoring, cover letters, history) |
+| `agent/src/main.rs` | The Rust agent (search, scoring, cover letters, history) |
 | `agent/Cargo.toml` | Rust dependencies |
 | `profile.json` | **Your settings** – name, email, summary, search lines, skills, limits. `phone` is optional; leave it out to keep your number off the public dashboard |
 | `.github/workflows/fork-report.yml` | Daily email listing who forked or starred the repo (needs `GMAIL_USER` and `GMAIL_APP_PASSWORD` secrets) |
 | `site/index.html` | Dashboard (tracker, charts, cover letters) |
 | `site/sw.js`, `site/manifest.webmanifest`, `site/icons/` | PWA (install + offline) |
 | `.github/workflows/job-agent.yml` | Hourly check → runs the agent once per time slot, then deploys |
+| `.github/workflows/quality.yml` | Formatting, tests, Clippy and dependency security audit |
 
 ## Change what it searches for
 Edit `profile.json` → `searches`. Each run uses `searches_per_run` lines (default 2) and moves on to the next lines in the following run, so all 16 lines are covered every 2 days while staying inside Groq's free daily tokens. Write them like Google searches, e.g. `site:naukri.com .NET technical lead Hyderabad`.
@@ -73,7 +74,8 @@ LinkedIn **groups** and the logged-in **hashtag feed** need a LinkedIn login, so
      "https://www.google.com/alerts/feeds/1234567890/9876543210"
    ],
    ```
-Add as many alerts as you like. Good ones:
+Add up to 10 alerts. Good ones:
+- For safety, the agent accepts only HTTPS Google Alerts feed URLs (`www.google.com/alerts/feeds/`) and does not follow redirects.
 - `site:linkedin.com/jobs ".NET" lead Hyderabad` (LinkedIn job pages)
 - `site:linkedin.com/posts hiring ".NET" Hyderabad` (HR hiring posts)
 - `#hiring ".NET" Hyderabad`
@@ -105,12 +107,14 @@ Add as many alerts as you like. Good ones:
 
 ## Privacy
 - Your dashboard and its `jobs.json` are **public web pages**, and they include the cover letters.
+- `profile.json` is committed to this repository. In a public repository, its name, email and search preferences are public too; remove anything you do not want published.
+- The agent sends the profile summary and job details to Groq for scoring. Cover-letter requests also include the candidate name and contact details configured in `profile.json`. Keep `GROQ_API_KEY` in GitHub Actions secrets, never in the profile.
 - Leave `phone` out of `profile.json` (the default). Cover letters then end with your name and email only. Each run also removes any phone number found in saved cover letters.
 - Add your phone number by hand when you send an application.
 
 ## Good to know
 - One day uses about 8 web searches. When `gpt-oss-120b` reaches its daily limit the agent switches to `gpt-oss-20b`; scoring and letters run on Qwen to save search tokens. If every model hits a limit, the run continues with keyword scores.
-- AI web search can occasionally return an old or filled posting. Dead links are removed automatically, but check the job page before applying.
+- AI web search can occasionally return an old or filled posting. Check the original job page before applying.
 - Recruiter emails appear only when the posting itself shows one – the agent never guesses emails.
 - GitHub pauses schedules after 60 days with no commits. You'll get an email; re-enable it in the Actions tab, or push any small change.
 - `experience_years` can be a decimal, e.g. `14.5`.

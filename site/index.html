@@ -3,6 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; base-uri 'none'; object-src 'none'; form-action 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; upgrade-insecure-requests">
+<meta name="referrer" content="no-referrer">
 <title>Job Tracker – Sandeep Miriyala</title>
 <link rel="manifest" href="manifest.webmanifest">
 <meta name="theme-color" content="#000633">
@@ -171,7 +173,7 @@
     <div class="foot">
       <button id="dCopy">Copy letter</button>
       <a id="dMail" class="btn">Open in email</a>
-      <a id="dApply" class="btn primary" target="_blank" rel="noreferrer">Open job & apply</a>
+      <a id="dApply" class="btn primary" target="_blank" rel="noopener noreferrer">Open job & apply</a>
       <button id="dClose">Close</button>
     </div>
   </div>
@@ -186,6 +188,12 @@ const TABS = [
 ];
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
+const safeJobUrl = (value) => {
+  try {
+    const url = new URL(value);
+    return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password ? url.href : "";
+  } catch { return ""; }
+};
 const color = (s) => (s >= 75 ? "#1f8a4c" : s >= 60 ? "#c98a00" : "#7a8394");
 const todayStr = () => new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
 // Days since a YYYY-MM-DD date (null if unknown)
@@ -289,12 +297,12 @@ function tableHtml(jobs) {
     return `<tr>
       <td class="nowrap" title="${esc(d)}">${a === null ? "–" : a === 0 ? "Today" : a === 1 ? "Yesterday" : a + " days ago"}<br><small style="color:var(--muted)">${esc(d)}</small></td>
       <td><span class="sc" style="background:${color(j.score)}" title="${j.ai ? "AI score" : "Keyword score"}">${j.score}</span></td>
-      <td><a class="tt" href="${esc(j.url)}" target="_blank" rel="noreferrer">${esc(j.title)}</a>${j.first_seen === todayStr() ? ' <span class="new">NEW</span>' : ""}</td>
+      <td><a class="tt" href="${esc(j.url)}" target="_blank" rel="noopener noreferrer">${esc(j.title)}</a>${j.first_seen === todayStr() ? ' <span class="new">NEW</span>' : ""}</td>
       <td>${esc(j.company)}</td>
       <td>${esc(j.location)}</td>
       <td><span class="src">${esc(j.source)}</span></td>
       <td><select data-id="${esc(j.id)}" aria-label="Status for ${esc(j.title)}">${STATUSES.map((x) => `<option${x === s ? " selected" : ""}>${x}</option>`).join("")}</select></td>
-      <td class="nowrap"><button data-letter="${esc(j.id)}">Letter</button> <a class="btn primary" href="${esc(j.url)}" target="_blank" rel="noreferrer">Apply</a></td>
+      <td class="nowrap"><button data-letter="${esc(j.id)}">Letter</button> <a class="btn primary" href="${esc(j.url)}" target="_blank" rel="noopener noreferrer">Apply</a></td>
     </tr>`;
   }).join("");
   return `<div class="tablewrap"><table class="grid"><thead><tr>${head}<th class="nosort">Actions</th></tr></thead><tbody>${body}</tbody></table></div>`;
@@ -313,7 +321,7 @@ function renderList() {
     return `<article class="job">
       <div class="score" style="background:${color(j.score)}" title="${j.ai ? "AI score" : "Keyword score"}">${j.score}</div>
       <div>
-        <a class="title" href="${esc(j.url)}" target="_blank" rel="noreferrer">${esc(j.title)}</a>
+        <a class="title" href="${esc(j.url)}" target="_blank" rel="noopener noreferrer">${esc(j.title)}</a>
         <div class="meta"><span class="src">${esc(j.source)}</span>${j.first_seen === todayStr() ? '<span class="new">NEW</span>' : ""}
           ${esc(j.company)} · ${esc(j.location)}${j.salary ? " · " + esc(j.salary) : ""}${j.posted ? " · " + esc(postedText(j.posted)) : ""}</div>
         <div class="reason">${j.ai ? "AI: " : ""}${esc(j.reason)}</div>
@@ -323,7 +331,7 @@ function renderList() {
       <div class="actions">
         <div class="row">
           <button data-letter="${esc(j.id)}">${j.cover_letter || edits[j.id]?.letter ? "Cover letter" : "Write letter"}</button>
-          <a class="btn primary" href="${esc(j.url)}" target="_blank" rel="noreferrer">Apply</a>
+          <a class="btn primary" href="${esc(j.url)}" target="_blank" rel="noopener noreferrer">Apply</a>
         </div>
         <select data-id="${esc(j.id)}">${STATUSES.map((x) => `<option${x === s ? " selected" : ""}>${x}</option>`).join("")}</select>
       </div>
@@ -470,7 +478,13 @@ fetch("jobs.json", { cache: "no-store" })
     try { savedMin = localStorage.getItem("jt-min"); } catch (e) {}
     const startMin = savedMin !== null ? +savedMin : (d.dashboard_min_score ?? 40);
     $("min").value = startMin; $("minv").value = startMin;
-    data.jobs = (d.jobs || []).filter((j) => { const a = ageDays(j.posted); return a === null || a <= maxAge; });
+    data.jobs = (Array.isArray(d.jobs) ? d.jobs : [])
+      .filter((j) => {
+        if (!j || !safeJobUrl(j.url)) return false;
+        const age = ageDays(j.posted);
+        return age === null || age <= maxAge;
+      })
+      .map((j) => ({ ...j, url: safeJobUrl(j.url) }));
     const upd = d.updated_at ? new Date(d.updated_at).toLocaleString("en-IN", { timeZone: "Asia/Kolkata", dateStyle: "medium", timeStyle: "short" }) : "–";
     $("sub").textContent = `Updated ${upd} IST · auto-updates at ${(d.next_runs_ist || []).join(", ")} · ${d.ai_enabled ? "AI scoring + cover letters on" : "add GROQ_API_KEY for AI"}`;
     renderAll();
