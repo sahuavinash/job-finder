@@ -22,6 +22,8 @@ At present, I do not use this project to sell products or services, charge for a
 
 I intend to use personal resources only and keep employer-owned code, equipment, accounts, credentials, confidential information, and other proprietary materials out of this project. Personal-time development or a non-commercial purpose does not by itself determine ownership or resolve contractual obligations. Review applicable employment/IP agreements and workplace policies; seek qualified legal advice if uncertain. The license applies only to material I have the right to license; it does not grant rights to job listings, third-party content, trademarks, or dependencies. This project is source-available under a non-commercial license, not an OSI-approved open-source license.
 
+See [Project Purpose, License, and Use](docs/project-purpose-and-use.md) for additional context on job listing sources, privacy, scheduled workflows, and limitations.
+
 ---
 
 ## Setup (one key only)
