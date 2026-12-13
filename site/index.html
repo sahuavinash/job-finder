@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; base-uri 'none'; object-src 'none'; form-action 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; upgrade-insecure-requests">
 <meta name="referrer" content="no-referrer">
-<title>Job Tracker – Sandeep Miriyala</title>
+<title>Multi-CV Job Tracker</title>
 <link rel="manifest" href="manifest.webmanifest">
 <meta name="theme-color" content="#000633">
 <link rel="icon" type="image/svg+xml" href="icons/icon.svg">
@@ -59,6 +59,7 @@
   .title { font-weight:600; font-size:16px; color:var(--navy); text-decoration:none; }
   .meta { font-size:13px; color:#3c4657; margin-top:3px; display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
   .src { font-size:11px; padding:2px 8px; border-radius:999px; background:#eef2f7; color:var(--navy); font-weight:600; }
+  .cv { font-size:11px; padding:2px 8px; border-radius:999px; background:#ede9fe; color:#5b21b6; font-weight:600; }
   .new { font-size:11px; padding:2px 8px; border-radius:999px; background:#e7f6ee; color:var(--green); font-weight:700; }
   .reason { font-size:13px; margin-top:6px; }
   .missing { font-size:12px; color:#8a5a00; margin-top:3px; }
@@ -119,7 +120,7 @@
       <img src="icons/icon.svg" alt="" width="40" height="40" class="logo">
       <div>
       <h1>Job Tracker</h1>
-      <p class="sub" id="sub">.NET + Agentic AI roles · Sandeep Miriyala</p>
+      <p class="sub" id="sub">Multiple CVs · relevant jobs and application tracking</p>
       </div>
     </div>
     <div class="hbtns">
@@ -146,6 +147,7 @@
 
   <div class="tabs" id="tabs"></div>
   <div class="bar2">
+    <label>CV <select id="candidate" aria-label="Filter by CV"><option value="">All CVs</option></select></label>
     <label>Posted on <input type="date" id="jobDate" aria-label="Show jobs posted on this date"></label>
     <button id="today" type="button" title="Show jobs posted today">Today</button>
     <button id="allDates" type="button" title="Show every job kept (last 10 days)">Last 10 days</button>
@@ -208,13 +210,18 @@ const postedText = (d) => {
 };
 
 let data = { jobs: [], runs: [] };
-let tab = "todo", source = "", selectedDate = todayStr(), tracker = {}, edits = {};
+let tab = "todo", source = "", candidate = "", selectedDate = todayStr(), tracker = {}, edits = {};
 // Empty date = all dates; otherwise only jobs first found on that day
 // A job's date = the day it was posted (falls back to the day the agent found it when the posting has no date)
 const jobDay = (j) => (/^\d{4}-\d{2}-\d{2}/.test(j.posted || "") ? j.posted.slice(0, 10) : j.first_seen || "");
-const jobsForSelectedDate = () => (selectedDate ? data.jobs.filter((j) => jobDay(j) === selectedDate) : data.jobs);
+const candidateLabel = (j) => j.candidate_name || j.candidate_file || "Profile";
+const jobsForCandidate = () => (candidate ? data.jobs.filter((j) => (j.candidate_id || "") === candidate) : data.jobs);
+const jobsForSelectedDate = () => {
+  const jobs = jobsForCandidate();
+  return selectedDate ? jobs.filter((j) => jobDay(j) === selectedDate) : jobs;
+};
 // The date filter applies to "To apply" and "All". Shortlisted / Applied / Interview / Offer / Rejected always show every job.
-const jobsForTab = (t) => (t === "todo" || t === "all" ? jobsForSelectedDate() : data.jobs);
+const jobsForTab = (t) => (t === "todo" || t === "all" ? jobsForSelectedDate() : jobsForCandidate());
 try { tracker = JSON.parse(localStorage.getItem("tracker") || "{}"); } catch (e) {}
 try { edits = JSON.parse(localStorage.getItem("edits") || "{}"); } catch (e) {}
 const save = () => { try { localStorage.setItem("tracker", JSON.stringify(tracker)); localStorage.setItem("edits", JSON.stringify(edits)); } catch (e) {} };
@@ -232,12 +239,15 @@ function inTab(j, t) {
 function renderStats() {
   const jobs = jobsForSelectedDate();
   const count = (fn) => jobs.filter(fn).length;
-  const all = Object.values(tracker);
+  const ids = new Set(jobsForCandidate().map((j) => j.id));
+  const all = Object.entries(tracker)
+    .filter(([id]) => !candidate || ids.has(id))
+    .map(([, value]) => value);
   const tcount = (fn) => all.filter(fn).length; // tracker keeps history even after old jobs drop off
   const appliedToday = tcount((t) => t.applied === todayStr());
   const items = [
     ["all", "Jobs found", jobs.length, "var(--navy)"],
-    ["today", "Posted today", data.jobs.filter((j) => jobDay(j) === todayStr()).length, "var(--blue)"],
+    ["today", "Posted today", jobsForCandidate().filter((j) => jobDay(j) === todayStr()).length, "var(--blue)"],
     ["todo", "Not applied", count((j) => ["New", "Shortlisted"].includes(statusOf(j))), "var(--amber)"],
     ["Applied", "Total applied", tcount((t) => !!t.applied), "var(--green)"],
     ["Applied", "Applied today", appliedToday, "var(--green)"],
@@ -280,6 +290,7 @@ const COLS = [
   ["posted", "Posted", (j) => jobDay(j)],
   ["score", "Score", (j) => j.score],
   ["title", "Job title", (j) => j.title.toLowerCase()],
+  ["candidate", "CV", (j) => candidateLabel(j).toLowerCase()],
   ["company", "Company", (j) => (j.company || "").toLowerCase()],
   ["location", "Location", (j) => (j.location || "").toLowerCase()],
   ["source", "Source", (j) => j.source],
@@ -298,6 +309,7 @@ function tableHtml(jobs) {
       <td class="nowrap" title="${esc(d)}">${a === null ? "–" : a === 0 ? "Today" : a === 1 ? "Yesterday" : a + " days ago"}<br><small style="color:var(--muted)">${esc(d)}</small></td>
       <td><span class="sc" style="background:${color(j.score)}" title="${j.ai ? "AI score" : "Keyword score"}">${j.score}</span></td>
       <td><a class="tt" href="${esc(j.url)}" target="_blank" rel="noopener noreferrer">${esc(j.title)}</a>${j.first_seen === todayStr() ? ' <span class="new">NEW</span>' : ""}</td>
+      <td><span class="cv">${esc(candidateLabel(j))}</span></td>
       <td>${esc(j.company)}</td>
       <td>${esc(j.location)}</td>
       <td><span class="src">${esc(j.source)}</span></td>
@@ -312,7 +324,7 @@ const syncView = () => document.querySelectorAll("[data-view]").forEach((b) => b
 function renderList() {
   const min = +$("min").value, q = $("q").value.toLowerCase(), sort = $("sort").value;
   let jobs = jobsForTab(tab).filter((j) => inTab(j, tab) && (!source || j.source === source) && (tab !== "todo" && tab !== "all" ? true : j.score >= min) &&
-    (!q || `${j.title} ${j.company} ${j.location}`.toLowerCase().includes(q)));
+    (!q || `${j.title} ${j.company} ${j.location} ${candidateLabel(j)}`.toLowerCase().includes(q)));
   jobs.sort(sort === "date" ? (a, b) => jobDay(b).localeCompare(jobDay(a)) || b.score - a.score : (a, b) => b.score - a.score || jobDay(b).localeCompare(jobDay(a)));
   if (!jobs.length) { $("list").innerHTML = `<div class="empty">No jobs here. Try another tab, a different source, or move the Min score slider left.</div>`; return; }
   if (view === "table") { $("list").innerHTML = tableHtml(jobs); return; }
@@ -323,7 +335,7 @@ function renderList() {
       <div>
         <a class="title" href="${esc(j.url)}" target="_blank" rel="noopener noreferrer">${esc(j.title)}</a>
         <div class="meta"><span class="src">${esc(j.source)}</span>${j.first_seen === todayStr() ? '<span class="new">NEW</span>' : ""}
-          ${esc(j.company)} · ${esc(j.location)}${j.salary ? " · " + esc(j.salary) : ""}${j.posted ? " · " + esc(postedText(j.posted)) : ""}</div>
+          <span class="cv">${esc(candidateLabel(j))}</span> ${esc(j.company)} · ${esc(j.location)}${j.salary ? " · " + esc(j.salary) : ""}${j.posted ? " · " + esc(postedText(j.posted)) : ""}</div>
         <div class="reason">${j.ai ? "AI: " : ""}${esc(j.reason)}</div>
         ${j.missing && j.missing.length ? `<div class="missing">Missing: ${esc(j.missing.join(", "))}</div>` : ""}
         ${t && t.applied ? `<div class="missing" style="color:var(--green)">Applied on ${esc(t.applied)}</div>` : ""}
@@ -348,9 +360,9 @@ function openLetter(id) {
   current = j;
   const e = edits[id] || {};
   $("dTitle").textContent = j.title;
-  $("dWho").textContent = `${j.company} · ${j.location} · ${j.source}`;
+  $("dWho").textContent = `${candidateLabel(j)} · ${j.company} · ${j.location} · ${j.source}`;
   $("dEmail").value = e.email ?? j.recruiter_email ?? "";
-  $("dSubject").value = e.subject ?? (j.cover_subject || `Application for ${j.title} – Sandeep Miriyala`);
+  $("dSubject").value = e.subject ?? (j.cover_subject || `Application for ${j.title} – ${candidateLabel(j)}`);
   $("dLetter").value = e.letter ?? j.cover_letter ?? "";
   $("dApply").href = j.url;
   updateMail();
@@ -373,6 +385,11 @@ $("dClose").onclick = () => { $("dlg").close(); renderList(); };
 // ---------- Events ----------
 $("jobDate").max = todayStr();
 $("jobDate").value = selectedDate;
+$("candidate").addEventListener("change", () => {
+  candidate = $("candidate").value;
+  source = "";
+  renderAll();
+});
 const syncDateBtn = () => {
   $("allDates").classList.toggle("on", !selectedDate);
   $("today").classList.toggle("on", selectedDate === todayStr());
@@ -469,6 +486,10 @@ fetch("jobs.json", { cache: "no-store" })
   .then((r) => { if (!r.ok) throw new Error(); return r.json(); })
   .then((d) => {
     data = d;
+    const candidates = Array.isArray(d.candidates) ? d.candidates : [];
+    $("candidate").innerHTML = '<option value="">All CVs</option>' + candidates
+      .filter((c) => c && c.id)
+      .map((c) => `<option value="${esc(c.id)}">${esc(c.name || c.file_name || "CV")}</option>`).join("");
     // Show only jobs posted in the last N days (default 7). Jobs with no posting date are kept.
     const maxAge = d.max_post_age_days || 10;
     $("jobDate").min = new Date(Date.now() - maxAge * 86400000).toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
@@ -486,7 +507,8 @@ fetch("jobs.json", { cache: "no-store" })
       })
       .map((j) => ({ ...j, url: safeJobUrl(j.url) }));
     const upd = d.updated_at ? new Date(d.updated_at).toLocaleString("en-IN", { timeZone: "Asia/Kolkata", dateStyle: "medium", timeStyle: "short" }) : "–";
-    $("sub").textContent = `Updated ${upd} IST · auto-updates at ${(d.next_runs_ist || []).join(", ")} · ${d.ai_enabled ? "AI scoring + cover letters on" : "add GROQ_API_KEY for AI"}`;
+    const cvCount = candidates.length > 1 ? ` · ${candidates.length} CVs` : "";
+    $("sub").textContent = `Updated ${upd} IST${cvCount} · auto-updates at ${(d.next_runs_ist || []).join(", ")} · ${d.ai_enabled ? "AI scoring + cover letters on" : "add GROQ_API_KEY for AI"}`;
     renderAll();
   })
   .catch(() => { $("list").innerHTML = '<div class="empty">No job data yet. In GitHub: Actions → “Job Agent” → Run workflow.</div>'; renderAll(); });

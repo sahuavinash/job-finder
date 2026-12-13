@@ -1,9 +1,9 @@
 //! Job Agent (Rust)
 //! 1. Groq web search across public job listings and company sites
 //! 2. Merge with the previous run (from your live GitHub Pages site) and drop old jobs
-//! 3. Score new jobs against your profile (keywords + Groq AI)
-//! 4. Write cover letters for the best new jobs
-//! 5. Save site/jobs.json for the dashboard
+//! 3. Build one candidate profile per CV in cvs/ (or use profile.json as a fallback)
+//! 4. Score new jobs against the matching candidate (keywords + Groq AI)
+//! 5. Write cover letters for the best new jobs and save site/jobs.json
 
 use anyhow::{anyhow, Result};
 use chrono::{Datelike, Duration, NaiveDate, Timelike, Utc};
@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{hash_map::DefaultHasher, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Mutex;
 use std::time::Duration as StdDuration;
 
@@ -21,10 +23,12 @@ const MAX_FEED_BYTES: usize = 1_048_576;
 const MAX_API_RESPONSE_BYTES: usize = 4_194_304;
 const MAX_DB_BYTES: usize = 8_388_608;
 const MAX_ALERT_FEEDS: usize = 10;
+const MAX_CV_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_CVS: usize = 50;
 
 // ---------------- Data ----------------
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 struct Profile {
     name: String,
     email: String,
@@ -58,6 +62,9 @@ struct Profile {
     /// Drop jobs posted more than this many days ago
     #[serde(default = "default_max_post_age")]
     max_post_age_days: i64,
+    /// Folder containing CV files. CV_DIR, when set, takes precedence.
+    #[serde(default)]
+    cv_dir: String,
 }
 
 fn default_true() -> bool {
@@ -74,6 +81,34 @@ fn default_max_post_age() -> i64 {
 
 fn default_searches_per_run() -> usize {
     2
+}
+
+fn default_cv_dir() -> &'static str {
+    if Path::new("Resume").is_dir() {
+        "Resume"
+    } else {
+        "cvs"
+    }
+}
+
+#[derive(Clone)]
+struct CandidateProfile {
+    /// Empty for the legacy profile.json-only mode; otherwise a stable CV-based id.
+    id: String,
+    file_name: String,
+    name: String,
+    email: String,
+    phone: String,
+    experience_years: f32,
+    summary: String,
+    /// Kept private to the agent and only sent to the model for matching.
+    resume_text: String,
+    core_skills: Vec<String>,
+    ai_skills: Vec<String>,
+    good_titles: Vec<String>,
+    good_locations: Vec<String>,
+    domain_bonus: Vec<String>,
+    exclude: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -108,6 +143,13 @@ struct Job {
     cover_subject: String,
     #[serde(default)]
     cover_letter: String,
+    /// Candidate this listing was matched to. Empty for legacy profile.json jobs.
+    #[serde(default)]
+    candidate_id: String,
+    #[serde(default)]
+    candidate_name: String,
+    #[serde(default)]
+    candidate_file: String,
 }
 
 struct JobCandidate {
@@ -129,6 +171,13 @@ struct RunLog {
     total: usize,
 }
 
+#[derive(Serialize, Deserialize, Clone, Default)]
+struct CandidateInfo {
+    id: String,
+    name: String,
+    file_name: String,
+}
+
 #[derive(Serialize, Deserialize, Default)]
 struct Db {
     #[serde(default)]
@@ -143,6 +192,8 @@ struct Db {
     dashboard_min_score: i64,
     #[serde(default)]
     jobs: Vec<Job>,
+    #[serde(default)]
+    candidates: Vec<CandidateInfo>,
     #[serde(default)]
     runs: Vec<RunLog>,
 }
@@ -225,6 +276,18 @@ fn job_id(url: &str) -> String {
     let mut h = DefaultHasher::new();
     norm.hash(&mut h);
     format!("{:x}", h.finish())
+}
+
+fn job_id_for_candidate(url: &str, candidate_id: &str) -> String {
+    if candidate_id.is_empty() {
+        job_id(url)
+    } else {
+        job_id(&format!(
+            "{}|{}",
+            url.trim().trim_end_matches('/'),
+            candidate_id
+        ))
+    }
 }
 
 fn source_from_url(url: &str) -> String {
@@ -346,9 +409,423 @@ fn find_email(text: &str) -> String {
         .unwrap_or_default()
 }
 
+fn collapse_text(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn file_stem_label(path: &Path) -> String {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("CV")
+        .replace(['_', '-'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_supported_cv(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str(),
+        "pdf" | "docx" | "txt" | "md" | "markdown" | "rtf"
+    )
+}
+
+fn read_cv_file(path: &Path) -> Result<String> {
+    let size = std::fs::metadata(path)?.len();
+    if size > MAX_CV_BYTES {
+        return Err(anyhow!(
+            "file is {} bytes; the limit is {} bytes",
+            size,
+            MAX_CV_BYTES
+        ));
+    }
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "txt" | "md" | "markdown" => Ok(String::from_utf8_lossy(&std::fs::read(path)?).into()),
+        "rtf" => {
+            let raw = String::from_utf8_lossy(&std::fs::read(path)?).into_owned();
+            let without_controls = Regex::new(r"\\[a-z]+\d* ?|[{}]")
+                .unwrap()
+                .replace_all(&raw, " ")
+                .to_string();
+            Ok(collapse_text(&without_controls))
+        }
+        "docx" => {
+            let output = Command::new("unzip")
+                .args(["-p"])
+                .arg(path)
+                .arg("word/document.xml")
+                .output()
+                .map_err(|e| anyhow!("could not run unzip for DOCX: {e}"))?;
+            if !output.status.success() {
+                return Err(anyhow!("unzip could not read word/document.xml"));
+            }
+            Ok(strip_html(&String::from_utf8_lossy(&output.stdout)))
+        }
+        "pdf" => {
+            let output = Command::new("pdftotext")
+                .args(["-layout"])
+                .arg(path)
+                .arg("-")
+                .output()
+                .map_err(|e| anyhow!("could not run pdftotext for PDF: {e}"))?;
+            if !output.status.success() {
+                return Err(anyhow!(
+                    "pdftotext failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+            Ok(String::from_utf8_lossy(&output.stdout).into())
+        }
+        _ => Err(anyhow!("unsupported CV format")),
+    }
+}
+
+fn section_heading(line: &str) -> bool {
+    let t = line.trim().to_ascii_lowercase();
+    matches!(
+        t.as_str(),
+        "summary"
+            | "professional summary"
+            | "profile"
+            | "profile summary"
+            | "objective"
+            | "career objective"
+            | "skills"
+            | "technical skills"
+            | "experience"
+            | "work experience"
+            | "professional experience"
+            | "education"
+            | "projects"
+            | "certifications"
+            | "achievements"
+    ) || (!line.trim().is_empty()
+        && line.trim().len() <= 40
+        && !line.contains(' ')
+        && line
+            .trim()
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || !c.is_ascii_alphabetic()))
+}
+
+fn extract_name(text: &str, fallback: &str) -> String {
+    for line in text.lines().take(15) {
+        let candidate = collapse_text(line)
+            .trim_matches(|c: char| "|,-:·".contains(c))
+            .to_string();
+        if candidate.is_empty()
+            || candidate.len() > 70
+            || candidate.contains('@')
+            || candidate.to_ascii_lowercase().contains("resume")
+            || candidate.to_ascii_lowercase().contains("curriculum")
+            || candidate.chars().any(|c| c.is_ascii_digit())
+            || section_heading(&candidate)
+        {
+            continue;
+        }
+        let words: Vec<&str> = candidate.split_whitespace().collect();
+        if (2..=5).contains(&words.len())
+            && words
+                .iter()
+                .all(|w| w.chars().any(|c| c.is_ascii_alphabetic()))
+        {
+            return candidate;
+        }
+    }
+    fallback.to_string()
+}
+
+fn extract_summary(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    for (i, line) in lines.iter().enumerate() {
+        let lower = line.to_ascii_lowercase();
+        if [
+            "summary",
+            "professional summary",
+            "profile",
+            "profile summary",
+            "objective",
+        ]
+        .contains(&lower.as_str())
+        {
+            let mut out = String::new();
+            for next in lines.iter().skip(i + 1) {
+                if section_heading(next) && !next.contains('.') {
+                    break;
+                }
+                if !next.is_empty() {
+                    if !out.is_empty() {
+                        out.push(' ');
+                    }
+                    out.push_str(next);
+                }
+                if out.len() >= 1800 {
+                    break;
+                }
+            }
+            if !out.is_empty() {
+                return out.chars().take(1800).collect();
+            }
+        }
+    }
+    collapse_text(text).chars().take(1800).collect()
+}
+
+fn matching_terms(text: &str, configured: &[String], common: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    for term in configured
+        .iter()
+        .map(String::as_str)
+        .chain(common.iter().copied())
+    {
+        if has_word(&text.to_ascii_lowercase(), &term.to_ascii_lowercase())
+            && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(term))
+        {
+            out.push(term.to_string());
+        }
+    }
+    out
+}
+
+const COMMON_CORE_SKILLS: &[&str] = &[
+    "java",
+    "spring",
+    "spring boot",
+    "javascript",
+    "typescript",
+    "react",
+    "angular",
+    "node.js",
+    "node",
+    "go",
+    "golang",
+    "kotlin",
+    "swift",
+    "php",
+    "ruby",
+    "c++",
+    "aws",
+    "gcp",
+    "docker",
+    "kubernetes",
+    "terraform",
+    "postgresql",
+    "mysql",
+    "mongodb",
+    "redis",
+    "graphql",
+    "rest",
+    "git",
+    "linux",
+    "snowflake",
+    "spark",
+    "hadoop",
+    "tableau",
+    "power bi",
+];
+
+const COMMON_AI_SKILLS: &[&str] = &[
+    "machine learning",
+    "deep learning",
+    "natural language processing",
+    "nlp",
+    "llm",
+    "generative ai",
+    "genai",
+    "rag",
+    "langchain",
+    "langgraph",
+    "pytorch",
+    "tensorflow",
+    "scikit-learn",
+    "computer vision",
+    "prompt engineering",
+    "vector database",
+];
+
+const COMMON_TITLES: &[&str] = &[
+    "developer",
+    "engineer",
+    "architect",
+    "technical lead",
+    "team lead",
+    "manager",
+    "analyst",
+    "scientist",
+    "consultant",
+    "designer",
+];
+
+const COMMON_LOCATIONS: &[&str] = &[
+    "remote",
+    "india",
+    "hyderabad",
+    "bangalore",
+    "bengaluru",
+    "mumbai",
+    "pune",
+    "chennai",
+    "delhi",
+    "gurgaon",
+    "noida",
+    "new york",
+    "united states",
+    "usa",
+    "united kingdom",
+    "uk",
+    "canada",
+];
+
+fn candidate_from_profile(p: &Profile, file_name: String) -> CandidateProfile {
+    CandidateProfile {
+        id: String::new(),
+        file_name,
+        name: p.name.clone(),
+        email: p.email.clone(),
+        phone: p.phone.clone(),
+        experience_years: p.experience_years,
+        summary: p.summary.clone(),
+        resume_text: p.summary.clone(),
+        core_skills: p.core_skills.clone(),
+        ai_skills: p.ai_skills.clone(),
+        good_titles: p.good_titles.clone(),
+        good_locations: p.good_locations.clone(),
+        domain_bonus: p.domain_bonus.clone(),
+        exclude: p.exclude.clone(),
+    }
+}
+
+fn candidate_from_cv(base: &Profile, path: &Path, text: &str) -> CandidateProfile {
+    let lower = text.to_ascii_lowercase();
+    let core = matching_terms(&lower, &base.core_skills, COMMON_CORE_SKILLS);
+    let ai = matching_terms(&lower, &base.ai_skills, COMMON_AI_SKILLS);
+    let titles = matching_terms(&lower, &base.good_titles, COMMON_TITLES);
+    let locations = matching_terms(&lower, &base.good_locations, COMMON_LOCATIONS);
+    let domains = matching_terms(&lower, &base.domain_bonus, &[]);
+    let id = format!("cv-{}", job_id(&path.to_string_lossy()));
+    CandidateProfile {
+        id,
+        file_name: path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("CV")
+            .to_string(),
+        name: extract_name(text, &file_stem_label(path)),
+        email: find_email(text),
+        phone: String::new(),
+        experience_years: Regex::new(r"(?i)(\d+(?:\.\d+)?)\s*\+?\s*(?:years|yrs)")
+            .unwrap()
+            .captures(text)
+            .and_then(|c| c[1].parse().ok())
+            .unwrap_or(base.experience_years),
+        summary: extract_summary(text),
+        resume_text: text.chars().take(20_000).collect(),
+        core_skills: if core.is_empty() {
+            base.core_skills.clone()
+        } else {
+            core
+        },
+        ai_skills: if ai.is_empty() {
+            base.ai_skills.clone()
+        } else {
+            ai
+        },
+        good_titles: if titles.is_empty() {
+            base.good_titles.clone()
+        } else {
+            titles
+        },
+        good_locations: if locations.is_empty() {
+            base.good_locations.clone()
+        } else {
+            locations
+        },
+        domain_bonus: if domains.is_empty() {
+            base.domain_bonus.clone()
+        } else {
+            domains
+        },
+        exclude: base.exclude.clone(),
+    }
+}
+
+fn load_candidates(
+    base: &Profile,
+    profile_path: &str,
+    cv_dir: &str,
+) -> Result<Vec<CandidateProfile>> {
+    let dir = PathBuf::from(if cv_dir.trim().is_empty() {
+        default_cv_dir()
+    } else {
+        cv_dir
+    });
+    if !dir.exists() {
+        println!(
+            "CV directory {} not found – using profile.json as the candidate",
+            dir.display()
+        );
+        return Ok(vec![candidate_from_profile(base, profile_path.to_string())]);
+    }
+    if !dir.is_dir() {
+        return Err(anyhow!("CV_DIR is not a directory: {}", dir.display()));
+    }
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)?
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|path| path.is_file() && is_supported_cv(path))
+        .collect();
+    paths.sort();
+    if paths.is_empty() {
+        println!(
+            "No supported CV files found in {} – using profile.json as the candidate",
+            dir.display()
+        );
+        return Ok(vec![candidate_from_profile(base, profile_path.to_string())]);
+    }
+    if paths.len() > MAX_CVS {
+        return Err(anyhow!(
+            "CV directory contains {}; the limit is {}",
+            paths.len(),
+            MAX_CVS
+        ));
+    }
+    let mut candidates = Vec::new();
+    for path in paths {
+        match read_cv_file(&path) {
+            Ok(text) if !text.trim().is_empty() => {
+                let candidate = candidate_from_cv(base, &path, &text);
+                println!(
+                    "Loaded CV {} → {} ({} skills)",
+                    candidate.file_name,
+                    candidate.name,
+                    candidate.core_skills.len() + candidate.ai_skills.len()
+                );
+                candidates.push(candidate);
+            }
+            Ok(_) => println!("Skipping empty CV {}", path.display()),
+            Err(e) => println!("Skipping {}: {e}", path.display()),
+        }
+    }
+    if candidates.is_empty() {
+        return Err(anyhow!(
+            "No readable CVs found in {}; add PDF, DOCX, TXT, Markdown or RTF files",
+            dir.display()
+        ));
+    }
+    Ok(candidates)
+}
+
 // ---------------- Scoring ----------------
 
-fn keyword_score(p: &Profile, j: &mut Job) {
+fn keyword_score(p: &CandidateProfile, j: &mut Job) {
     let text = format!("{} {} {}", j.title, j.summary, j.company).to_lowercase();
     let title = j.title.to_lowercase();
     let loc = j.location.to_lowercase();
@@ -416,6 +893,91 @@ fn keyword_score(p: &Profile, j: &mut Job) {
         .take(4)
         .cloned()
         .collect();
+}
+
+fn job_matches_candidate(p: &CandidateProfile, j: &Job) -> bool {
+    let text = format!("{} {}", j.title, j.summary).to_ascii_lowercase();
+    p.core_skills
+        .iter()
+        .chain(p.ai_skills.iter())
+        .any(|s| has_word(&text, s))
+}
+
+fn attach_candidate(j: &mut Job, candidate: &CandidateProfile) {
+    j.id = job_id_for_candidate(&j.url, &candidate.id);
+    j.candidate_id = candidate.id.clone();
+    j.candidate_name = candidate.name.clone();
+    j.candidate_file = candidate.file_name.clone();
+}
+
+fn profile_for_job_id<'a>(
+    candidate_id: &str,
+    candidates: &'a [CandidateProfile],
+) -> &'a CandidateProfile {
+    candidates
+        .iter()
+        .find(|candidate| candidate.id == candidate_id)
+        .unwrap_or(&candidates[0])
+}
+
+fn profile_for_job<'a>(j: &Job, candidates: &'a [CandidateProfile]) -> &'a CandidateProfile {
+    profile_for_job_id(&j.candidate_id, candidates)
+}
+
+fn candidate_role_terms(candidate: &CandidateProfile) -> String {
+    let mut roles = Vec::new();
+    for line in candidate.resume_text.lines() {
+        let line = collapse_text(line);
+        let lower = line.to_ascii_lowercase();
+        if line.len() <= 90
+            && (lower.contains("developer")
+                || lower.contains("engineer")
+                || lower.contains("architect")
+                || lower.contains("lead")
+                || lower.contains("scientist")
+                || lower.contains("analyst")
+                || lower.contains("manager"))
+            && !roles.iter().any(|x: &String| x.eq_ignore_ascii_case(&line))
+        {
+            roles.push(line);
+        }
+        if roles.len() == 2 {
+            break;
+        }
+    }
+    if roles.is_empty() {
+        roles.extend(candidate.good_titles.iter().take(2).cloned());
+    }
+    roles.join(" ")
+}
+
+fn candidate_search_query(base_query: &str, candidate: &CandidateProfile) -> String {
+    let search_hints = base_query
+        .split_whitespace()
+        .filter(|part| {
+            let lower = part.to_ascii_lowercase();
+            lower.starts_with("site:") || lower.contains("remote")
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let role = candidate_role_terms(candidate);
+    let skills = candidate
+        .core_skills
+        .iter()
+        .chain(candidate.ai_skills.iter())
+        .take(6)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let location = candidate
+        .good_locations
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "India remote".into());
+    format!("{} {} {} {} jobs", search_hints, role, skills, location)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 // ---------------- Groq client ----------------
@@ -1023,9 +1585,11 @@ async fn alert_feeds(http: &reqwest::Client, p: &Profile) -> Vec<Job> {
     out
 }
 
-async fn ai_score(g: &Groq, p: &Profile, j: &mut Job) {
+async fn ai_score(g: &Groq, p: &CandidateProfile, j: &mut Job) {
     let input = json!({
+        "candidate_name": p.name,
         "candidate_summary": p.summary,
+        "resume_text": p.resume_text.chars().take(6000).collect::<String>(),
         "job": {
             "title": j.title,
             "company": j.company,
@@ -1073,7 +1637,7 @@ async fn ai_score(g: &Groq, p: &Profile, j: &mut Job) {
     }
 }
 
-async fn cover_letter(g: &Groq, p: &Profile, j: &mut Job) {
+async fn cover_letter(g: &Groq, p: &CandidateProfile, j: &mut Job) {
     let contact = if p.phone.trim().is_empty() {
         p.email.clone()
     } else {
@@ -1173,6 +1737,9 @@ async fn main() -> Result<()> {
             "profile alert feeds must be HTTPS Google Alerts feed URLs"
         ));
     }
+    let cv_dir = env("CV_DIR").unwrap_or_else(|| p.cv_dir.clone());
+    let candidates = load_candidates(&p, &profile_path, &cv_dir)?;
+    println!("Searching for {} candidate profile(s)", candidates.len());
     let http = reqwest::Client::builder()
         .user_agent("Mozilla/5.0 (job-agent; personal job search)")
         .https_only(true)
@@ -1273,55 +1840,83 @@ async fn main() -> Result<()> {
 
     let mut found: Vec<Job> = vec![];
     if let Some(g) = groq.as_ref().filter(|_| !p.searches.is_empty()) {
-        // Rotate through the search list: a few searches per run keeps inside the free daily tokens
+        // Keep the original portal rotation for profile.json-only mode. With a CV folder,
+        // rotate candidates and use the configured query only for its site/remote hints.
         let slot = current_slot();
         let per_run = p.searches_per_run.max(1).min(p.searches.len().max(1));
         let run_no = now.ordinal() as usize * 4 + slot;
-        // Every run includes LinkedIn searches (jobs + HR posts) and other portals, each list taking turns
-        let is_li = |q: &&String| q.to_lowercase().contains("linkedin");
-        let is_remote = |q: &&String| {
-            !q.to_lowercase().contains("linkedin") && q.to_lowercase().contains("remote")
-        };
-        let li: Vec<&String> = p.searches.iter().filter(is_li).collect();
-        let remote: Vec<&String> = p.searches.iter().filter(is_remote).collect();
-        let other: Vec<&String> = p
-            .searches
-            .iter()
-            .filter(|q| !is_li(q) && !is_remote(q))
-            .collect();
-        let mut queries: Vec<&String> = vec![];
-        let li_n = if other.is_empty() {
-            per_run
-        } else if li.is_empty() {
-            0
-        } else {
-            per_run.div_ceil(2)
-        };
-        for i in 0..li_n.min(li.len().max(1)) {
-            if !li.is_empty() {
-                queries.push(li[(run_no * li_n + i) % li.len()]);
-            }
-        }
-        let other_n = per_run - queries.len();
-        for i in 0..other_n {
-            if !other.is_empty() {
-                queries.push(other[(run_no * other_n.max(1) + i) % other.len()]);
-            }
-        }
-        // Remote job sites: one extra search a day, in the 8 PM run
-        if slot == 3 && !remote.is_empty() {
-            queries.push(remote[now.ordinal() as usize % remote.len()]);
-        }
-        println!("Slot {slot}: {} web searches", queries.len());
-        for q in queries {
-            match groq_search(g, q, &today, p.max_post_age_days).await {
-                Ok(jobs) => {
-                    println!("  \"{q}\" → {} jobs", jobs.len());
-                    found.extend(jobs);
+        if candidates.len() == 1 && candidates[0].id.is_empty() {
+            let is_li = |q: &&String| q.to_lowercase().contains("linkedin");
+            let is_remote = |q: &&String| {
+                !q.to_lowercase().contains("linkedin") && q.to_lowercase().contains("remote")
+            };
+            let li: Vec<&String> = p.searches.iter().filter(is_li).collect();
+            let remote: Vec<&String> = p.searches.iter().filter(is_remote).collect();
+            let other: Vec<&String> = p
+                .searches
+                .iter()
+                .filter(|q| !is_li(q) && !is_remote(q))
+                .collect();
+            let mut queries: Vec<&String> = vec![];
+            let li_n = if other.is_empty() {
+                per_run
+            } else if li.is_empty() {
+                0
+            } else {
+                per_run.div_ceil(2)
+            };
+            for i in 0..li_n.min(li.len().max(1)) {
+                if !li.is_empty() {
+                    queries.push(li[(run_no * li_n + i) % li.len()]);
                 }
-                Err(e) => println!("  \"{q}\" failed: {e}"),
             }
-            pause().await;
+            let other_n = per_run - queries.len();
+            for i in 0..other_n {
+                if !other.is_empty() {
+                    queries.push(other[(run_no * other_n.max(1) + i) % other.len()]);
+                }
+            }
+            if slot == 3 && !remote.is_empty() {
+                queries.push(remote[now.ordinal() as usize % remote.len()]);
+            }
+            println!("Slot {slot}: {} web searches", queries.len());
+            for q in queries {
+                match groq_search(g, q, &today, p.max_post_age_days).await {
+                    Ok(jobs) => {
+                        println!("  \"{q}\" → {} jobs", jobs.len());
+                        found.extend(jobs);
+                    }
+                    Err(e) => println!("  \"{q}\" failed: {e}"),
+                }
+                pause().await;
+            }
+        } else {
+            let query_count = per_run.min(candidates.len().max(1));
+            println!(
+                "Slot {slot}: {} candidate-specific web searches",
+                query_count
+            );
+            for i in 0..query_count {
+                let candidate = &candidates[(run_no * query_count + i) % candidates.len()];
+                let base_query = &p.searches[(run_no * query_count + i) % p.searches.len()];
+                let query = candidate_search_query(base_query, candidate);
+                match groq_search(g, &query, &today, p.max_post_age_days).await {
+                    Ok(mut jobs) => {
+                        for job in &mut jobs {
+                            attach_candidate(job, candidate);
+                        }
+                        println!(
+                            "  {} / \"{}\" → {} jobs",
+                            candidate.file_name,
+                            query,
+                            jobs.len()
+                        );
+                        found.extend(jobs);
+                    }
+                    Err(e) => println!("  {} / \"{}\" failed: {e}", candidate.file_name, query),
+                }
+                pause().await;
+            }
         }
     } else {
         println!("GROQ_API_KEY missing – web search skipped");
@@ -1329,7 +1924,17 @@ async fn main() -> Result<()> {
     if !p.alert_feeds.is_empty() {
         let fe = alert_feeds(&http, &p).await;
         println!("Alert feeds: {} items", fe.len());
-        found.extend(fe);
+        if candidates.len() == 1 {
+            found.extend(fe);
+        } else {
+            for candidate in &candidates {
+                for job in &fe {
+                    let mut copy = job.clone();
+                    attach_candidate(&mut copy, candidate);
+                    found.push(copy);
+                }
+            }
+        }
     }
 
     // Keep only recent postings. Relative dates ("3 days ago") become real dates for the dashboard.
@@ -1337,13 +1942,7 @@ async fn main() -> Result<()> {
     // Drop jobs that mention none of your skills (e.g. building architects, sales, writers)
     if p.require_skill_match {
         let before = found.len();
-        found.retain(|j| {
-            let text = format!("{} {}", j.title, j.summary).to_lowercase();
-            p.core_skills
-                .iter()
-                .chain(p.ai_skills.iter())
-                .any(|s| has_word(&text, s))
-        });
+        found.retain(|j| job_matches_candidate(profile_for_job(j, &candidates), j));
         println!(
             "Match at least one of your skills: {} of {}",
             found.len(),
@@ -1381,7 +1980,12 @@ async fn main() -> Result<()> {
         .enumerate()
         .map(|(i, j)| {
             (
-                format!("{}|{}", j.title.to_lowercase(), j.company.to_lowercase()),
+                format!(
+                    "{}|{}|{}",
+                    j.candidate_id,
+                    j.title.to_lowercase(),
+                    j.company.to_lowercase()
+                ),
                 i,
             )
         })
@@ -1390,7 +1994,12 @@ async fn main() -> Result<()> {
     let mut seen_now: HashMap<String, ()> = HashMap::new();
     let found_count = found.len();
     for j in found {
-        let k = format!("{}|{}", j.title.to_lowercase(), j.company.to_lowercase());
+        let k = format!(
+            "{}|{}|{}",
+            j.candidate_id,
+            j.title.to_lowercase(),
+            j.company.to_lowercase()
+        );
         if seen_now.contains_key(&j.id) || seen_now.contains_key(&k) {
             continue;
         }
@@ -1405,14 +2014,16 @@ async fn main() -> Result<()> {
 
     // 4. Score new jobs without requesting job-board pages directly.
     for j in fresh.iter_mut() {
-        keyword_score(&p, j);
+        let candidate_id = j.candidate_id.clone();
+        keyword_score(profile_for_job_id(&candidate_id, &candidates), j);
         j.first_seen = today.clone();
         j.last_seen = today.clone();
     }
     fresh.sort_by_key(|job| std::cmp::Reverse(job.score));
     if let Some(g) = &groq {
         for j in fresh.iter_mut().take(p.max_ai_scores_per_run) {
-            ai_score(g, &p, j).await;
+            let candidate_id = j.candidate_id.clone();
+            ai_score(g, profile_for_job_id(&candidate_id, &candidates), j).await;
             pause().await;
         }
         fresh.sort_by_key(|job| std::cmp::Reverse(job.score));
@@ -1422,7 +2033,8 @@ async fn main() -> Result<()> {
             if letters >= p.max_cover_letters_per_run || j.score < p.min_score_for_cover_letter {
                 break;
             }
-            cover_letter(g, &p, j).await;
+            let candidate_id = j.candidate_id.clone();
+            cover_letter(g, profile_for_job_id(&candidate_id, &candidates), j).await;
             if !j.cover_letter.is_empty() {
                 letters += 1;
             }
@@ -1441,13 +2053,7 @@ async fn main() -> Result<()> {
     db.jobs.retain(|j| {
         (j.first_seen.is_empty() || j.first_seen >= cutoff)
             && post_age_days(&j.posted, today_d).is_none_or(|a| a <= max_age)
-            && (!p.require_skill_match || {
-                let text = format!("{} {}", j.title, j.summary).to_lowercase();
-                p.core_skills
-                    .iter()
-                    .chain(p.ai_skills.iter())
-                    .any(|s| has_word(&text, s))
-            })
+            && (!p.require_skill_match || job_matches_candidate(profile_for_job(j, &candidates), j))
     });
     // Tidy titles and dates of jobs saved by earlier versions
     for j in db.jobs.iter_mut() {
@@ -1463,7 +2069,10 @@ async fn main() -> Result<()> {
         }
     }
     // Cover letters are public on the dashboard: with no phone in profile.json, make sure none appears in any letter
-    if p.phone.trim().is_empty() {
+    if candidates
+        .iter()
+        .all(|candidate| candidate.phone.trim().is_empty())
+    {
         let mut cleaned = 0;
         for j in db.jobs.iter_mut() {
             let c = scrub_phone(&j.cover_letter);
@@ -1478,6 +2087,14 @@ async fn main() -> Result<()> {
     }
     db.max_post_age_days = max_age;
     db.dashboard_min_score = p.dashboard_min_score;
+    db.candidates = candidates
+        .iter()
+        .map(|candidate| CandidateInfo {
+            id: candidate.id.clone(),
+            name: candidate.name.clone(),
+            file_name: candidate.file_name.clone(),
+        })
+        .collect();
     db.jobs
         .sort_by(|a, b| b.first_seen.cmp(&a.first_seen).then(b.score.cmp(&a.score)));
     db.runs.push(RunLog {
@@ -1559,6 +2176,55 @@ mod tests {
             tidy_title(".NET Lead - Coforge | Naukri.com", "Coforge").0,
             ".NET Lead - Coforge"
         );
+    }
+    #[test]
+    fn extracts_candidate_from_cv_text() {
+        let base = Profile {
+            name: "Fallback Candidate".into(),
+            email: "fallback@example.com".into(),
+            phone: String::new(),
+            experience_years: 5.0,
+            summary: "Fallback summary".into(),
+            searches: vec!["site:example.com developer India".into()],
+            core_skills: vec![".net".into(), "python".into()],
+            ai_skills: vec!["rag".into()],
+            good_titles: vec!["engineer".into()],
+            good_locations: vec!["India".into(), "remote".into()],
+            domain_bonus: vec!["fintech".into()],
+            exclude: vec!["internship".into()],
+            alert_feeds: vec![],
+            dashboard_min_score: 40,
+            require_skill_match: true,
+            keep_days: 10,
+            max_ai_scores_per_run: 10,
+            max_cover_letters_per_run: 2,
+            min_score_for_cover_letter: 60,
+            searches_per_run: 2,
+            max_post_age_days: 10,
+            cv_dir: "cvs".into(),
+        };
+        let path = Path::new("cvs/alice-doe.txt");
+        let text = "Alice Doe\nalice@example.com\nSenior Java Engineer\n\nSummary\n8 years building Java and Spring Boot services for fintech teams.\n\nSkills\nJava, Spring Boot, AWS";
+        let candidate = candidate_from_cv(&base, path, text);
+        assert_eq!(candidate.name, "Alice Doe");
+        assert_eq!(candidate.email, "alice@example.com");
+        assert_eq!(candidate.experience_years, 8.0);
+        assert!(candidate.core_skills.iter().any(|s| s == "java"));
+        assert!(candidate.core_skills.iter().any(|s| s == "spring boot"));
+        assert!(
+            candidate_search_query("site:linkedin.com/jobs remote", &candidate)
+                .contains("site:linkedin.com/jobs")
+        );
+    }
+
+    #[test]
+    fn candidate_job_ids_are_distinct() {
+        let url = "https://jobs.example.com/role";
+        assert_ne!(
+            job_id_for_candidate(url, "cv-a"),
+            job_id_for_candidate(url, "cv-b")
+        );
+        assert_eq!(job_id_for_candidate(url, ""), job_id(url));
     }
     #[test]
     fn validates_external_urls() {

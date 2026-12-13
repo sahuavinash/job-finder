@@ -1,2 +1,7 @@
 agent/target/
 site/jobs.json
+.DS_Store
+cvs/*
+!cvs/README.md
+Resume/*
+!Resume/README.md

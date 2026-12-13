@@ -93,6 +93,12 @@ jobs:
             agent/target
           key: rust-${{ runner.os }}-${{ hashFiles('agent/Cargo.lock') }}
 
+      - name: Install CV text extractors
+        if: ${{ hashFiles('Resume/*.pdf', 'Resume/*.PDF', 'Resume/*.docx', 'Resume/*.DOCX', 'cvs/*.pdf', 'cvs/*.PDF', 'cvs/*.docx', 'cvs/*.DOCX') != '' }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y poppler-utils unzip
+
       - name: Run Rust job agent
         run: cargo run --release --manifest-path agent/Cargo.toml
         env:
