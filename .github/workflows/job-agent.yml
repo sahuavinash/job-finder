@@ -84,6 +84,15 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Checkout private resume repository
+        uses: actions/checkout@v7
+        with:
+          repository: sahuavinash/job-finder-resumes
+          token: ${{ secrets.RESUME_REPO_TOKEN }}
+          path: private-resumes
+          sparse-checkout: |
+            Resume
+
       - name: Cache Rust build
         uses: actions/cache@v6
         with:
@@ -94,7 +103,7 @@ jobs:
           key: rust-${{ runner.os }}-${{ hashFiles('agent/Cargo.lock') }}
 
       - name: Install CV text extractors
-        if: ${{ hashFiles('Resume/*.pdf', 'Resume/*.PDF', 'Resume/*.docx', 'Resume/*.DOCX', 'cvs/*.pdf', 'cvs/*.PDF', 'cvs/*.docx', 'cvs/*.DOCX') != '' }}
+        if: ${{ hashFiles('private-resumes/Resume/*.pdf', 'private-resumes/Resume/*.PDF', 'private-resumes/Resume/*.docx', 'private-resumes/Resume/*.DOCX') != '' }}
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y poppler-utils unzip
@@ -105,6 +114,7 @@ jobs:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           SLOT: ${{ needs.check.outputs.slot }}
           PAGES_URL: ${{ needs.check.outputs.pages_url }}
+          CV_DIR: private-resumes/Resume
 
       - uses: actions/configure-pages@v6
         continue-on-error: true   # only reads Pages settings; a GitHub hiccup here shouldn't stop the deploy

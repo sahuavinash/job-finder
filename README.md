@@ -32,26 +32,29 @@ See [Project Purpose, License, and Use](docs/project-purpose-and-use.md) for add
 2. **Repo secret:** Settings → Secrets and variables → Actions → New repository secret → Name `GROQ_API_KEY`.
 3. **Pages:** Settings → Pages → Source: **GitHub Actions**. Use a public repository, or a private repository if GitHub Pages is available for your plan/organization.
 4. **First run:** Actions → **Job Agent** → Run workflow (first run ~3–5 min while Rust compiles; later runs are faster thanks to caching).
-5. Open `https://sandeep-miriyala.github.io/job-finder/` → **Install app** (Android/desktop) or Share → Add to Home Screen (iPhone).
+5. Open `https://sahuavinash.github.io/job-finder/` → **Install app** (Android/desktop) or Share → Add to Home Screen (iPhone).
 
 For local runs, install Rust/Cargo first using [Rustup](https://rust-lang.org/tools/install/), then restart the terminal or run `source "$HOME/.cargo/env"`. PDF extraction needs `pdftotext`; DOCX extraction needs `unzip`.
 
 ### Search with multiple CVs
 
-Put the CV files you want to search for in `Resume/`. PDF, DOCX, TXT, Markdown and RTF files are supported. The agent creates one candidate profile per file, derives that candidate's skills and experience, rotates candidate-specific web searches, scores each job against the matching CV, and writes a cover letter for that candidate. The dashboard has a **CV** filter so results and application tracking can be viewed separately.
+Put the CV files you want to search for in `Resume/` for local runs. PDF, DOCX, TXT, Markdown and RTF files are supported. The agent creates one candidate profile per file, derives that candidate's skills and experience, rotates candidate-specific web searches, scores each job against the matching CV, and writes a cover letter for that candidate. The dashboard has a **CV** filter so results and application tracking can be viewed separately.
 
 The default input directory is `Resume` when it exists, otherwise `cvs`; set `CV_DIR` to override it. PDF files require `pdftotext` and DOCX files require `unzip`. If the directory is absent or empty, the existing `profile.json` flow is used unchanged. CV text is only sent to Groq for matching and is not written into `site/jobs.json`; CV files are ignored by Git by default.
+
+For the public GitHub repository, the deployed workflow reads CVs from the separate private repository `sahuavinash/job-finder-resumes`. It checks out only that repository's `Resume/` folder into the runner and never commits the CV files to this public repository. The workflow needs a fine-grained GitHub token with **Contents: read-only** access to the private resume repository, saved in this repository as the `RESUME_REPO_TOKEN` Actions secret.
 
 ### Deploy and keep it running
 
 The deployed version runs on GitHub Actions and publishes the generated `site/` folder to GitHub Pages. A folder that exists only on your Mac is not visible to a GitHub Actions runner.
 
-1. Commit and push the code changes. The CV files can remain local for local runs. To let GitHub Actions search these CVs, the files must also exist in the repository checkout; because CVs are private, use a private repository with Pages available on your plan or accept that files committed to a public repository are downloadable.
-2. In the repository, open **Settings → Secrets and variables → Actions**, choose **New repository secret**, and add `GROQ_API_KEY`. Never put this key in `profile.json`.
-3. Open **Settings → Pages** and set **Build and deployment → Source** to **GitHub Actions**. This is the publishing source used by the existing workflow. See [GitHub's Pages workflow setup](https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site).
-4. Open **Actions → Job Agent → Run workflow** once. Confirm the run completes and open the Pages URL shown in the deployment/environment output. For this repository it will normally be `https://<owner>.github.io/job-finder/`.
-5. Leave the **Job Agent** workflow enabled. It checks hourly from roughly 10:11 AM to 11:11 PM IST, but runs the agent once in each of the four daily slots: around 10 AM, 1 PM, 4 PM and 8 PM IST. It reads the previous `jobs.json`, searches only the current slot's CVs/queries, and redeploys the dashboard.
-6. Check **Actions → Job Agent** after the first scheduled day. If a run fails, open the failed step; common causes are a missing secret, Pages not enabled, an invalid profile, or CV files not present in the checkout.
+1. Keep the CV files in the private repository `sahuavinash/job-finder-resumes/Resume/`. For local runs, they can also remain in this repository's ignored `Resume/` folder.
+2. Create a fine-grained GitHub token with access only to `sahuavinash/job-finder-resumes`, with **Contents: read-only** permission. In this public repository, open **Settings → Secrets and variables → Actions**, choose **New repository secret**, and add it as `RESUME_REPO_TOKEN`.
+3. In the same repository, add the Groq key as the `GROQ_API_KEY` Actions secret. Never put either token in `profile.json`.
+4. Open **Settings → Pages** and set **Build and deployment → Source** to **GitHub Actions**. This is the publishing source used by the existing workflow. See [GitHub's Pages workflow setup](https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site).
+5. Open **Actions → Job Agent → Run workflow** once. Confirm the run completes and open the Pages URL shown in the deployment/environment output. For this repository it will normally be `https://<owner>.github.io/job-finder/`.
+6. Leave the **Job Agent** workflow enabled. It checks hourly from roughly 10:11 AM to 11:11 PM IST, but runs the agent once in each of the four daily slots: around 10 AM, 1 PM, 4 PM and 8 PM IST. It reads the previous `jobs.json`, searches only the current slot's CVs/queries, and redeploys the dashboard.
+7. Check **Actions → Job Agent** after the first scheduled day. If a run fails, open the failed step; common causes are a missing secret, an expired token, Pages not enabled, an invalid profile, or CV files not present in the private repository.
 
 GitHub can automatically disable scheduled workflows in public repositories after 60 days without repository activity. Re-enable the workflow in **Actions** or push a small maintenance commit if that happens; see [GitHub's workflow enable/disable guidance](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/disable-and-enable-workflows).
 
@@ -68,7 +71,7 @@ CV_DIR=Resume GROQ_API_KEY=your_key cargo run --release --manifest-path agent/Ca
 | `agent/src/main.rs` | The Rust agent (search, scoring, cover letters, history) |
 | `agent/Cargo.toml` | Rust dependencies |
 | `profile.json` | **Your settings** – name, email, summary, search lines, skills, limits. `phone` is optional; leave it out to keep your number off the public dashboard |
-| `Resume/` | Input folder for the CVs. CV files are ignored by Git by default |
+| `Resume/` | Local input folder for CVs; deployed CVs live in the separate private `job-finder-resumes` repository |
 | `cvs/` | Backward-compatible fallback input folder; see `cvs/README.md` |
 | `.github/workflows/fork-report.yml` | Daily email listing who forked or starred the repo (needs `GMAIL_USER` and `GMAIL_APP_PASSWORD` secrets) |
 | `site/index.html` | Dashboard (tracker, charts, cover letters) |
@@ -147,9 +150,10 @@ Add up to 10 alerts. Good ones:
 - Use **Backup** to download them and **Restore** on another device.
 
 ## Privacy
-- Your dashboard and its `jobs.json` are **public web pages**, and they include the cover letters.
+- Your dashboard and its `jobs.json` are **public web pages**, and they include the cover letters. Moving CVs to a private repository does not make the published dashboard private.
 - The dashboard includes candidate names and CV file names so results can be filtered; it does not publish the extracted CV text.
 - `profile.json` is committed to this repository. In a public repository, its name, email and search preferences are public too; remove anything you do not want published.
+- The CV PDFs are stored in the separate private `job-finder-resumes` repository and are not part of this public repository's history after the cleanup.
 - The agent sends the profile summary and job details to Groq for scoring. Cover-letter requests also include the candidate name and contact details configured in `profile.json`. Keep `GROQ_API_KEY` in GitHub Actions secrets, never in the profile.
 - Leave `phone` out of `profile.json` (the default). Cover letters then end with your name and email only. Each run also removes any phone number found in saved cover letters.
 - Add your phone number by hand when you send an application.
