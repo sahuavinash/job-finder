@@ -26,13 +26,14 @@ See [Project Purpose, License, and Use](docs/project-purpose-and-use.md) for add
 
 ---
 
-## Setup (one key only)
+## Setup
 
 1. **Groq key (free):** https://console.groq.com → API Keys → Create API Key.
-2. **Repo secret:** Settings → Secrets and variables → Actions → New repository secret → Name `GROQ_API_KEY`.
-3. **Pages:** Settings → Pages → Source: **GitHub Actions**. Use a public repository, or a private repository if GitHub Pages is available for your plan/organization.
-4. **First run:** Actions → **Job Agent** → Run workflow (first run ~3–5 min while Rust compiles; later runs are faster thanks to caching).
-5. Open `https://sahuavinash.github.io/job-finder/` → **Install app** (Android/desktop) or Share → Add to Home Screen (iPhone).
+2. **Private CV access:** Create a fine-grained GitHub token with access only to [`sahuavinash/job-finder-resumes`](https://github.com/sahuavinash/job-finder-resumes) and **Contents: read-only** permission. Add it under **Settings → Secrets and variables → Actions → New repository secret** with the name `RESUME_REPO_TOKEN`.
+3. **Groq secret:** Add the Groq key under **Settings → Secrets and variables → Actions → New repository secret** with the name `GROQ_API_KEY`. Never put either token in `profile.json`.
+4. **Pages:** Settings → Pages → Source: **GitHub Actions**. Use a public repository, or a private repository if GitHub Pages is available for your plan/organization.
+5. **First run:** Actions → **Job Agent** → Run workflow (first run ~3–5 min while Rust compiles; later runs are faster thanks to caching).
+6. Open `https://sahuavinash.github.io/job-finder/` → **Install app** (Android/desktop) or Share → Add to Home Screen (iPhone).
 
 For local runs, install Rust/Cargo first using [Rustup](https://rust-lang.org/tools/install/), then restart the terminal or run `source "$HOME/.cargo/env"`. PDF extraction needs `pdftotext`; DOCX extraction needs `unzip`.
 
@@ -40,7 +41,7 @@ For local runs, install Rust/Cargo first using [Rustup](https://rust-lang.org/to
 
 Put the CV files you want to search for in `Resume/` for local runs. PDF, DOCX, TXT, Markdown and RTF files are supported. The agent creates one candidate profile per file, derives that candidate's skills and experience, rotates candidate-specific web searches, scores each job against the matching CV, and writes a cover letter for that candidate. The dashboard has a **CV** filter so results and application tracking can be viewed separately.
 
-The default input directory is `Resume` when it exists, otherwise `cvs`; set `CV_DIR` to override it. PDF files require `pdftotext` and DOCX files require `unzip`. If the directory is absent or empty, the existing `profile.json` flow is used unchanged. CV text is only sent to Groq for matching and is not written into `site/jobs.json`; CV files are ignored by Git by default.
+The default input directory is `Resume` when it exists, otherwise `cvs`; set `CV_DIR` to override it. PDF files require `pdftotext` and DOCX files require `unzip`. If the directory is absent or empty, the existing `profile.json` flow is used unchanged. CV text is only sent to Groq for matching and is not written into `site/jobs.json`; local CV files are ignored by Git in this public repository.
 
 For the public GitHub repository, the deployed workflow reads CVs from the separate private repository `sahuavinash/job-finder-resumes`. It checks out only that repository's `Resume/` folder into the runner and never commits the CV files to this public repository. The workflow needs a fine-grained GitHub token with **Contents: read-only** access to the private resume repository, saved in this repository as the `RESUME_REPO_TOKEN` Actions secret.
 
@@ -80,9 +81,9 @@ CV_DIR=Resume GROQ_API_KEY=your_key cargo run --release --manifest-path agent/Ca
 | `.github/workflows/quality.yml` | Formatting, tests, Clippy and dependency security audit |
 
 ## Change what it searches for
-Edit `profile.json` → `searches`. Each run uses `searches_per_run` lines (default 2) and moves on to the next lines in the following run, so all 16 lines are covered every 2 days while staying inside Groq's free daily tokens. Write them like Google searches, e.g. `site:naukri.com .NET technical lead Hyderabad`.
+Edit `profile.json` → `searches`. Each run uses `searches_per_run` lines (default 2) and moves on to the next lines in the following run, so all configured search lines are covered on a rotating schedule while staying inside Groq's free daily tokens. Write them like Google searches, e.g. `site:naukri.com .NET technical lead Hyderabad`.
 
-When `Resume/` or `cvs/` contains files, the configured search lines provide portal and remote hints while the role, skills and location are taken from each CV. Up to `searches_per_run` CVs are searched per run, rotating through the folder across runs.
+When the local `Resume/` or `cvs/` folder, or the deployed private resume folder, contains files, the configured search lines provide portal and remote hints while the role, skills and location are taken from each CV. Up to `searches_per_run` CVs are searched per run, rotating through the folder across runs.
 
 ## How the schedule works
 GitHub often runs cron jobs late or skips them. So the workflow checks **every hour from 10:11 AM to 11:11 PM IST**. Each check reads the run log in your live `jobs.json` and runs the agent only if the current slot hasn't run yet today:
