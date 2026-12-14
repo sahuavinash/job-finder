@@ -45,6 +45,10 @@ The default input directory is `Resume` when it exists, otherwise `cvs`; set `CV
 
 For the public GitHub repository, the deployed workflow reads CVs from the separate private repository `sahuavinash/job-finder-resumes`. It checks out only that repository's `Resume/` folder into the runner and never commits the CV files to this public repository. The workflow needs a fine-grained GitHub token with **Contents: read-only** access to the private resume repository, saved in this repository as the `RESUME_REPO_TOKEN` Actions secret.
 
+### Target roles
+
+The current profile targets **Senior Product Manager**, **Principal Product Manager**, **Group Product Manager**, **Technical Product Manager**, and **AI Product Manager** roles. The explicit `target_roles` setting takes priority over role titles inferred from an engineering CV, and non-product-manager job titles are filtered out. Update `target_roles`, `good_titles`, and `searches` in `profile.json` if you want to change the role focus.
+
 ### Deploy and keep it running
 
 The deployed version runs on GitHub Actions and publishes the generated `site/` folder to GitHub Pages. A folder that exists only on your Mac is not visible to a GitHub Actions runner.
@@ -71,7 +75,7 @@ CV_DIR=Resume GROQ_API_KEY=your_key cargo run --release --manifest-path agent/Ca
 |---|---|
 | `agent/src/main.rs` | The Rust agent (search, scoring, cover letters, history) |
 | `agent/Cargo.toml` | Rust dependencies |
-| `profile.json` | **Your settings** – name, email, summary, search lines, skills, limits. `phone` is optional; leave it out to keep your number off the public dashboard |
+| `profile.json` | **Your settings** – name, email, target roles, search lines, skills, limits. `phone` is optional; leave it out to keep your number off the public dashboard |
 | `Resume/` | Local input folder for CVs; deployed CVs live in the separate private `job-finder-resumes` repository |
 | `cvs/` | Backward-compatible fallback input folder; see `cvs/README.md` |
 | `.github/workflows/fork-report.yml` | Daily email listing who forked or starred the repo (needs `GMAIL_USER` and `GMAIL_APP_PASSWORD` secrets) |
@@ -139,7 +143,7 @@ Add up to 10 alerts. Good ones:
 - Jobs with no posting date are kept, because their age can't be checked.
 
 ## Dashboard filters
-- The dashboard opens on **Today**. Pick another date with **Posted on** (up to 10 days back), or click **Last 10 days** to see everything.
+- The dashboard opens on **Last 10 days** so previous searches remain visible. Use **Today** or **Posted on** to narrow the list to a specific date.
 - The date filter applies to **To apply** and **All**. The Shortlisted, Applied, Interview, Offer and Rejected tabs always show every job.
 - **Min score:** type a number or drag the slider. Your choice is remembered on that device. The starting value is `dashboard_min_score` in `profile.json`.
 - **Sort:** *Newest posted* (default) or *Best match*.

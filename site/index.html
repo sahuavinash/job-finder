@@ -198,6 +198,17 @@ const safeJobUrl = (value) => {
 };
 const color = (s) => (s >= 75 ? "#1f8a4c" : s >= 60 ? "#c98a00" : "#7a8394");
 const todayStr = () => new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+const formatIst = (value) => {
+  if (!value) return "";
+  const raw = String(value);
+  const iso = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(raw)
+    ? raw.replace(" ", "T") + ":00+05:30"
+    : raw;
+  const parsed = new Date(iso);
+  return Number.isNaN(parsed.getTime())
+    ? raw
+    : parsed.toLocaleString("en-IN", { timeZone: "Asia/Kolkata", dateStyle: "medium", timeStyle: "short" });
+};
 // Days since a YYYY-MM-DD date (null if unknown)
 const ageDays = (d) => {
   if (!/^\d{4}-\d{2}-\d{2}/.test(d || "")) return null;
@@ -210,7 +221,7 @@ const postedText = (d) => {
 };
 
 let data = { jobs: [], runs: [] };
-let tab = "todo", source = "", candidate = "", selectedDate = todayStr(), tracker = {}, edits = {};
+let tab = "todo", source = "", candidate = "", selectedDate = "", tracker = {}, edits = {};
 // Empty date = all dates; otherwise only jobs first found on that day
 // A job's date = the day it was posted (falls back to the day the agent found it when the posting has no date)
 const jobDay = (j) => (/^\d{4}-\d{2}-\d{2}/.test(j.posted || "") ? j.posted.slice(0, 10) : j.first_seen || "");
@@ -506,9 +517,11 @@ fetch("jobs.json", { cache: "no-store" })
         return age === null || age <= maxAge;
       })
       .map((j) => ({ ...j, url: safeJobUrl(j.url) }));
-    const upd = d.updated_at ? new Date(d.updated_at).toLocaleString("en-IN", { timeZone: "Asia/Kolkata", dateStyle: "medium", timeStyle: "short" }) : "–";
+    const upd = formatIst(d.updated_at) || "–";
+    const runAt = Array.isArray(d.runs) && d.runs.length ? d.runs[d.runs.length - 1].at : "";
+    const lastSearch = runAt ? `Last search ${formatIst(runAt)} IST` : "Last search not recorded";
     const cvCount = candidates.length > 1 ? ` · ${candidates.length} CVs` : "";
-    $("sub").textContent = `Updated ${upd} IST${cvCount} · auto-updates at ${(d.next_runs_ist || []).join(", ")} · ${d.ai_enabled ? "AI scoring + cover letters on" : "add GROQ_API_KEY for AI"}`;
+    $("sub").textContent = `${lastSearch} · data updated ${upd} IST${cvCount} · auto-updates at ${(d.next_runs_ist || []).join(", ")} · ${d.ai_enabled ? "AI scoring + cover letters on" : "add GROQ_API_KEY for AI"}`;
     renderAll();
   })
   .catch(() => { $("list").innerHTML = '<div class="empty">No job data yet. In GitHub: Actions → “Job Agent” → Run workflow.</div>'; renderAll(); });

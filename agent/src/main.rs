@@ -41,6 +41,9 @@ struct Profile {
     core_skills: Vec<String>,
     ai_skills: Vec<String>,
     good_titles: Vec<String>,
+    /// Explicit target roles override role terms inferred from an engineering CV.
+    #[serde(default)]
+    target_roles: Vec<String>,
     good_locations: Vec<String>,
     domain_bonus: Vec<String>,
     exclude: Vec<String>,
@@ -106,6 +109,7 @@ struct CandidateProfile {
     core_skills: Vec<String>,
     ai_skills: Vec<String>,
     good_titles: Vec<String>,
+    target_roles: Vec<String>,
     good_locations: Vec<String>,
     domain_bonus: Vec<String>,
     exclude: Vec<String>,
@@ -698,6 +702,7 @@ fn candidate_from_profile(p: &Profile, file_name: String) -> CandidateProfile {
         core_skills: p.core_skills.clone(),
         ai_skills: p.ai_skills.clone(),
         good_titles: p.good_titles.clone(),
+        target_roles: p.target_roles.clone(),
         good_locations: p.good_locations.clone(),
         domain_bonus: p.domain_bonus.clone(),
         exclude: p.exclude.clone(),
@@ -744,6 +749,7 @@ fn candidate_from_cv(base: &Profile, path: &Path, text: &str) -> CandidateProfil
         } else {
             titles
         },
+        target_roles: base.target_roles.clone(),
         good_locations: if locations.is_empty() {
             base.good_locations.clone()
         } else {
@@ -839,8 +845,15 @@ fn keyword_score(p: &CandidateProfile, j: &mut Job) {
     let mut score: i64 = 0;
     score += (core.len() as i64 * 6).min(30);
     score += (ai.len() as i64 * 8).min(30);
-    if p.good_titles.iter().any(|t| title.contains(t.as_str())) {
+    let target_role_match = p.target_roles.is_empty()
+        || p.target_roles
+            .iter()
+            .any(|role| title.contains(role.as_str()));
+    if p.good_titles.iter().any(|t| title.contains(t.as_str())) || target_role_match {
         score += 15;
+    }
+    if !p.target_roles.is_empty() && !target_role_match {
+        score -= 35;
     }
     if p.good_locations
         .iter()
@@ -897,6 +910,14 @@ fn keyword_score(p: &CandidateProfile, j: &mut Job) {
 
 fn job_matches_candidate(p: &CandidateProfile, j: &Job) -> bool {
     let text = format!("{} {}", j.title, j.summary).to_ascii_lowercase();
+    if !p.target_roles.is_empty()
+        && !p
+            .target_roles
+            .iter()
+            .any(|role| j.title.to_ascii_lowercase().contains(role.as_str()))
+    {
+        return false;
+    }
     p.core_skills
         .iter()
         .chain(p.ai_skills.iter())
@@ -925,6 +946,9 @@ fn profile_for_job<'a>(j: &Job, candidates: &'a [CandidateProfile]) -> &'a Candi
 }
 
 fn candidate_role_terms(candidate: &CandidateProfile) -> String {
+    if !candidate.target_roles.is_empty() {
+        return candidate.target_roles.join(" ");
+    }
     let mut roles = Vec::new();
     for line in candidate.resume_text.lines() {
         let line = collapse_text(line);
@@ -2189,6 +2213,7 @@ mod tests {
             core_skills: vec![".net".into(), "python".into()],
             ai_skills: vec!["rag".into()],
             good_titles: vec!["engineer".into()],
+            target_roles: vec![],
             good_locations: vec!["India".into(), "remote".into()],
             domain_bonus: vec!["fintech".into()],
             exclude: vec!["internship".into()],
