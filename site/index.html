@@ -64,6 +64,24 @@
   .unverified { font-size:11px; padding:2px 8px; border-radius:999px; background:#fff4d6; color:#8a5a00; font-weight:600; }
   .reason { font-size:13px; margin-top:6px; }
   .missing { font-size:12px; color:#8a5a00; margin-top:3px; }
+  .score-toggle { margin-top:8px; padding:4px 10px; font-size:12px; border-radius:6px; border:1px solid var(--line); background:#f8f9fb; color:var(--navy); cursor:pointer; display:inline-flex; align-items:center; gap:5px; }
+  .score-toggle:hover { border-color:var(--navy); background:#eef2ff; }
+  .score-panel { grid-column:1 / -1; margin-top:4px; padding:12px 14px; border-radius:10px; background:#f8f9fb; border:1px solid var(--line); font-size:13px; line-height:1.45; }
+  .score-panel-head { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; margin-bottom:8px; }
+  .score-bar { width:100%; height:8px; border-radius:999px; background:#e3e6eb; overflow:hidden; margin:6px 0 10px; }
+  .score-bar > div { height:100%; border-radius:999px; }
+  .score-note { font-size:12px; color:#8a5a00; background:#fff4d6; border:1px solid #f2d68a; border-radius:8px; padding:6px 10px; margin:8px 0; }
+  .score-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:8px; margin-top:8px; }
+  .score-kv { background:#fff; border:1px solid var(--line); border-radius:8px; padding:8px 10px; }
+  .score-kv b { display:block; font-size:11px; text-transform:uppercase; letter-spacing:.03em; color:var(--muted); margin-bottom:3px; }
+  .score-formula { width:100%; border-collapse:collapse; margin-top:8px; background:#fff; border:1px solid var(--line); border-radius:8px; overflow:hidden; font-size:12px; }
+  .score-formula td { padding:5px 9px; border-bottom:1px solid var(--line); }
+  .score-formula tr:last-child td { border-bottom:0; }
+  .score-formula td:last-child { text-align:right; font-weight:600; white-space:nowrap; }
+  .score-muted { font-size:12px; color:var(--muted); margin:6px 0 0; }
+  .grid tr.score-row td { background:#f8f9fb; padding:10px 12px; }
+  .grid .sc-btn { border:0; background:transparent; padding:0; cursor:pointer; display:inline-flex; flex-direction:column; align-items:center; gap:2px; }
+  .grid .sc-btn small { font-size:10px; color:var(--brand); font-weight:600; white-space:nowrap; }
   .actions { display:grid; gap:6px; justify-items:end; align-content:start; }
   .actions .row { display:flex; gap:6px; }
 
@@ -223,6 +241,46 @@ const postedText = (d) => {
 
 let data = { jobs: [], runs: [] };
 let tab = "todo", source = "", candidate = "", selectedDate = "", tracker = {}, edits = {};
+const expandedScores = new Set();
+const scoreBand = (s) => (s >= 75 ? "Strong match (75–100)" : s >= 60 ? "Moderate match (60–74)" : "Lower match (0–59)");
+function scoreBreakdownHtml(j) {
+  const pct = Math.max(0, Math.min(100, Math.round(+j.score || 0)));
+  const cvFile = j.candidate_file ? ` (${esc(j.candidate_file)})` : "";
+  const dateInfo = j.posted
+    ? `${esc(j.posted)} (${j.posted_verified === true ? "verified on source" : "unverified search snippet"})`
+    : "unknown";
+  const missingHtml = j.missing && j.missing.length ? esc(j.missing.join(", ")) : "None listed";
+  const lowScaleNote = j.ai && pct > 0 && pct <= 15
+    ? `<div class="score-note">Note: This AI score (${pct}) is unusually low — the model may have returned a 1–10 scale value instead of 0–100.</div>`
+    : "";
+  const methodHtml = j.ai
+    ? `<div class="score-muted"><strong>How it was calculated (AI score):</strong> The Groq LLM evaluated your resume text (up to 6,000 chars) against the job title, company, location, and listing details (up to 1,500 chars) and returned a single 0–100 fit score, clamped to 0–100. Per-criterion sub-scores are not returned by the model or stored in <code>jobs.json</code>.</div>`
+    : `<div class="score-muted"><strong>How it was calculated (Keyword score formula):</strong> Final score is clamped to 0–100 using the rules below. Exact per-category point totals aren't stored in <code>jobs.json</code>; only the final score, matched summary, and missing list are saved.</div>
+      <table class="score-formula">
+        <tr><td>Core skills matched in title/summary/company</td><td>+6 each (max +30)</td></tr>
+        <tr><td>AI skills matched in title/summary/company</td><td>+8 each (max +30)</td></tr>
+        <tr><td>Target role / good title match</td><td>+15 (or −35 if target role misses)</td></tr>
+        <tr><td>Preferred location match</td><td>+10</td></tr>
+        <tr><td>Domain bonus match</td><td>+5</td></tr>
+        <tr><td>Experience requirement (7–your yrs / &lt;4 yrs)</td><td>+10 / −15</td></tr>
+        <tr><td>Excluded keyword present</td><td>−50</td></tr>
+      </table>`;
+  return `<div class="score-panel" role="region" aria-label="Score breakdown for ${esc(j.title)}">
+    <div class="score-panel-head">
+      <strong>${j.ai ? "AI Match Score" : "Keyword Match Score"}: ${pct} / 100</strong>
+      <span class="src">${esc(scoreBand(pct))}</span>
+    </div>
+    <div class="score-bar" aria-hidden="true"><div style="width:${pct}%;background:${color(pct)}"></div></div>
+    ${lowScaleNote}
+    <div class="score-grid">
+      <div class="score-kv"><b>${j.ai ? "AI Rationale" : "Matched Summary"}</b>${esc(j.reason || "No explanation recorded")}</div>
+      <div class="score-kv"><b>Missing Skills</b>${missingHtml}</div>
+      <div class="score-kv"><b>Matched CV</b>${esc(candidateLabel(j))}${cvFile}</div>
+      <div class="score-kv"><b>Posting Date</b>${dateInfo}</div>
+    </div>
+    ${methodHtml}
+  </div>`;
+}
 // Empty date = all dates; otherwise only jobs first found on that day
 // A job's date = the actual posting date (never falls back to first_seen so undated jobs can't look fresh)
 const jobDay = (j) => (/^\d{4}-\d{2}-\d{2}/.test(j.posted || "") ? j.posted.slice(0, 10) : "");
@@ -316,10 +374,10 @@ function tableHtml(jobs) {
   });
   const head = COLS.map(([k, label]) => `<th scope="col" data-sortcol="${k}"${k === tSort.key ? ` aria-sort="${tSort.dir > 0 ? "ascending" : "descending"}"` : ""}>${label}</th>`).join("");
   const body = rows.map((j) => {
-    const s = statusOf(j), d = jobDay(j), a = ageDays(d);
+    const s = statusOf(j), d = jobDay(j), a = ageDays(d), open = expandedScores.has(j.id);
     return `<tr>
       <td class="nowrap" title="${esc(d)}">${a === null ? "–" : a === 0 ? "Today" : a === 1 ? "Yesterday" : a + " days ago"}${j.posted_verified === true ? "" : ' <span class="unverified" title="Posting date came from search snippet, not verified on the job page">unverified</span>'}<br><small style="color:var(--muted)">${esc(d)}</small></td>
-      <td><span class="sc" style="background:${color(j.score)}" title="${j.ai ? "AI score" : "Keyword score"}">${j.score}</span></td>
+      <td><button type="button" class="sc-btn" data-score-toggle="${esc(j.id)}" aria-expanded="${open}" title="Show score calculation"><span class="sc" style="background:${color(j.score)}">${j.score}</span><small>${open ? "Hide ▴" : "Why? ▾"}</small></button></td>
       <td><a class="tt" href="${esc(j.url)}" target="_blank" rel="noopener noreferrer">${esc(j.title)}</a>${j.first_seen === todayStr() ? ' <span class="new">NEW</span>' : ""}</td>
       <td><span class="cv">${esc(candidateLabel(j))}</span></td>
       <td>${esc(j.company)}</td>
@@ -327,7 +385,7 @@ function tableHtml(jobs) {
       <td><span class="src">${esc(j.source)}</span></td>
       <td><select data-id="${esc(j.id)}" aria-label="Status for ${esc(j.title)}">${STATUSES.map((x) => `<option${x === s ? " selected" : ""}>${x}</option>`).join("")}</select></td>
       <td class="nowrap"><button data-letter="${esc(j.id)}">Letter</button> <a class="btn primary" href="${esc(j.url)}" target="_blank" rel="noopener noreferrer">Apply</a></td>
-    </tr>`;
+    </tr>${open ? `<tr class="score-row"><td colspan="9">${scoreBreakdownHtml(j)}</td></tr>` : ""}`;
   }).join("");
   return `<div class="tablewrap"><table class="grid"><thead><tr>${head}<th class="nosort">Actions</th></tr></thead><tbody>${body}</tbody></table></div>`;
 }
@@ -341,7 +399,7 @@ function renderList() {
   if (!jobs.length) { $("list").innerHTML = `<div class="empty">No jobs here. Try another tab, a different source, or move the Min score slider left.</div>`; return; }
   if (view === "table") { $("list").innerHTML = tableHtml(jobs); return; }
   $("list").innerHTML = jobs.map((j) => {
-    const s = statusOf(j), t = tracker[j.id];
+    const s = statusOf(j), t = tracker[j.id], open = expandedScores.has(j.id);
     return `<article class="job">
       <div class="score" style="background:${color(j.score)}" title="${j.ai ? "AI score" : "Keyword score"}">${j.score}</div>
       <div>
@@ -351,6 +409,7 @@ function renderList() {
         <div class="reason">${j.ai ? "AI: " : ""}${esc(j.reason)}</div>
         ${j.missing && j.missing.length ? `<div class="missing">Missing: ${esc(j.missing.join(", "))}</div>` : ""}
         ${t && t.applied ? `<div class="missing" style="color:var(--green)">Applied on ${esc(t.applied)}</div>` : ""}
+        <button type="button" class="score-toggle" data-score-toggle="${esc(j.id)}" aria-expanded="${open}">${open ? "Hide score details ▴" : "Score details ▾"}</button>
       </div>
       <div class="actions">
         <div class="row">
@@ -359,6 +418,7 @@ function renderList() {
         </div>
         <select data-id="${esc(j.id)}">${STATUSES.map((x) => `<option${x === s ? " selected" : ""}>${x}</option>`).join("")}</select>
       </div>
+      ${open ? scoreBreakdownHtml(j) : ""}
     </article>`;
   }).join("");
 }
@@ -454,6 +514,11 @@ document.addEventListener("click", (e) => {
     window.scrollTo({ top: $("tabs").offsetTop - 10, behavior: "smooth" });
   }
   const ch = e.target.closest("[data-src]"); if (ch) { source = ch.dataset.src; renderSources(); renderList(); }
+  const sbt = e.target.closest("[data-score-toggle]"); if (sbt) {
+    const id = sbt.dataset.scoreToggle;
+    if (expandedScores.has(id)) expandedScores.delete(id); else expandedScores.add(id);
+    renderList();
+  }
   const lt = e.target.closest("[data-letter]"); if (lt) openLetter(lt.dataset.letter);
   const vw = e.target.closest("[data-view]"); if (vw) { view = vw.dataset.view; try { localStorage.setItem("jt-view", view); } catch (err) {} syncView(); renderList(); }
   const th = e.target.closest("[data-sortcol]"); if (th) {
