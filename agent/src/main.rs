@@ -125,6 +125,9 @@ struct Job {
     source: String,
     #[serde(default)]
     posted: String,
+    /// True when `posted` was extracted directly from a job page, API, RSS feed, or URL date (not guessed by an LLM).
+    #[serde(default)]
+    posted_verified: bool,
     #[serde(default)]
     summary: String,
     #[serde(default)]
@@ -317,6 +320,7 @@ fn source_from_url(url: &str) -> String {
         ("weworkremotely.", "We Work Remotely"),
         ("himalayas.app", "Himalayas"),
         ("remoteok.", "RemoteOK"),
+        ("dailyremote.", "DailyRemote"),
         ("cutshort.", "Cutshort"),
         ("iimjobs.", "iimjobs"),
         ("shine.", "Shine"),
@@ -976,29 +980,52 @@ fn candidate_role_terms(candidate: &CandidateProfile) -> String {
 }
 
 fn candidate_search_query(base_query: &str, candidate: &CandidateProfile) -> String {
-    let search_hints = base_query
-        .split_whitespace()
-        .filter(|part| {
-            let lower = part.to_ascii_lowercase();
-            lower.starts_with("site:") || lower.contains("remote")
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-    let role = candidate_role_terms(candidate);
+    let tokens: Vec<&str> = base_query.split_whitespace().collect();
+    let mut hints: Vec<&str> = Vec::new();
+    for (i, part) in tokens.iter().enumerate() {
+        let lower = part.to_ascii_lowercase();
+        let keep = lower.starts_with("site:")
+            || lower.contains("remote")
+            || lower.starts_with('#')
+            || (*part == "OR"
+                && i > 0
+                && i + 1 < tokens.len()
+                && tokens[i - 1].to_ascii_lowercase().starts_with("site:")
+                && tokens[i + 1].to_ascii_lowercase().starts_with("site:"));
+        if keep {
+            hints.push(part);
+        }
+    }
+    let search_hints = hints.join(" ");
+    let role = if candidate.target_roles.len() > 3 {
+        candidate
+            .target_roles
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" OR ")
+    } else {
+        candidate_role_terms(candidate)
+    };
     let skills = candidate
         .core_skills
         .iter()
         .chain(candidate.ai_skills.iter())
-        .take(6)
+        .take(4)
         .cloned()
         .collect::<Vec<_>>()
         .join(" ");
-    let location = candidate
-        .good_locations
-        .first()
-        .cloned()
-        .unwrap_or_else(|| "India remote".into());
-    format!("{} {} {} {} jobs", search_hints, role, skills, location)
+    let location = if search_hints.to_ascii_lowercase().contains("remote") {
+        "India remote".to_string()
+    } else {
+        candidate
+            .good_locations
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "India".into())
+    };
+    format!("{} ({}) {} {} jobs", search_hints, role, skills, location)
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -1316,12 +1343,15 @@ fn post_age_days(posted: &str, today: NaiveDate) -> Option<i64> {
     }
     if t.len() >= 10 {
         if let Ok(d) = NaiveDate::parse_from_str(&t[..10], "%Y-%m-%d") {
-            return Some((today - d).num_days().max(0));
+            let diff = (today - d).num_days();
+            return if diff < -1 { None } else { Some(diff.max(0)) };
         }
     }
     // "30/10/2026", "30-10-2026", "4 Dec 2026", "Dec 4, 2026", "04 December 2026"
     let cleaned = t
         .replace(',', " ")
+        .replace("reposted on", "")
+        .replace("reposted", "")
         .replace("posted on", "")
         .replace("posted", "");
     let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1329,7 +1359,8 @@ fn post_age_days(posted: &str, today: NaiveDate) -> Option<i64> {
         "%d/%m/%Y", "%d-%m-%Y", "%d %b %Y", "%d %B %Y", "%b %d %Y", "%B %d %Y",
     ] {
         if let Ok(d) = NaiveDate::parse_from_str(&cleaned, f) {
-            return Some((today - d).num_days().max(0));
+            let diff = (today - d).num_days();
+            return if diff < -1 { None } else { Some(diff.max(0)) };
         }
     }
     if let Some(m) = Regex::new(r"\b(\d{1,2})[/-](\d{1,2})[/-](\d{4})\b")
@@ -1341,7 +1372,8 @@ fn post_age_days(posted: &str, today: NaiveDate) -> Option<i64> {
             m[2].parse().unwrap_or(0),
             m[1].parse().unwrap_or(0),
         ) {
-            return Some((today - d).num_days().max(0));
+            let diff = (today - d).num_days();
+            return if diff < -1 { None } else { Some(diff.max(0)) };
         }
     }
     if [
@@ -1351,7 +1383,13 @@ fn post_age_days(posted: &str, today: NaiveDate) -> Option<i64> {
         "few hours",
         "hours ago",
         "hour ago",
+        "hr ago",
+        "hrs ago",
         "minutes ago",
+        "minute ago",
+        "min ago",
+        "mins ago",
+        "seconds ago",
         "active today",
     ]
     .iter()
@@ -1372,6 +1410,16 @@ fn post_age_days(posted: &str, today: NaiveDate) -> Option<i64> {
             _ => n * 365,
         });
     }
+    let short_re = Regex::new(r"\b(\d+)\s*(mo|w|d|h|m)\s+ago\b").unwrap();
+    if let Some(c) = short_re.captures(&t) {
+        let n: i64 = c[1].parse().unwrap_or(0);
+        return Some(match &c[2] {
+            "h" | "m" => 0,
+            "d" => n,
+            "w" => n * 7,
+            _ => n * 30,
+        });
+    }
     if Regex::new(r"\b(a|one) (week|month|year) ago")
         .unwrap()
         .is_match(&t)
@@ -1387,6 +1435,617 @@ fn post_age_days(posted: &str, today: NaiveDate) -> Option<i64> {
     None
 }
 
+fn percent_encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Extract numeric LinkedIn job ID from `/jobs/view/...-<id>` or `/jobs/view/<id>`.
+fn linkedin_job_id(url: &str) -> Option<String> {
+    let lower = url.to_ascii_lowercase();
+    if !lower.contains("linkedin.com/jobs/view/") {
+        return None;
+    }
+    let re = Regex::new(r"(?i)linkedin\.com/jobs/view/(?:[^/?#]*-)?(\d{5,})(?:[/?#]|$)").ok()?;
+    re.captures(url).map(|c| c[1].to_string())
+}
+
+/// Naukri job URLs embed the posting date as `-DDMMYYxxxxxx` at the end of the path.
+fn naukri_date_from_url(url: &str, today: NaiveDate) -> Option<NaiveDate> {
+    if !url.to_ascii_lowercase().contains("naukri.com/") {
+        return None;
+    }
+    let re = Regex::new(r"-(\d{2})(\d{2})(\d{2})\d{6}(?:[?#]|$)").ok()?;
+    let c = re.captures(url)?;
+    let day: u32 = c[1].parse().ok()?;
+    let month: u32 = c[2].parse().ok()?;
+    let year: i32 = 2000 + c[3].parse::<i32>().ok()?;
+    let date = NaiveDate::from_ymd_opt(year, month, day)?;
+    if date > today + Duration::days(1) || (today - date).num_days() > 3650 {
+        return None;
+    }
+    Some(date)
+}
+
+/// Inspect HTML from a job posting page or LinkedIn guest job API.
+/// Returns `(posted_date, is_closed)`.
+fn extract_page_freshness(html: &str, today: NaiveDate) -> (Option<NaiveDate>, bool) {
+    let lower = html.to_ascii_lowercase();
+    let mut closed = [
+        "no longer accepting applications",
+        "closed-job__flavor--closed",
+        "this job has expired",
+        "job is no longer available",
+        "position has been filled",
+        "this listing has expired",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker));
+
+    // Check JSON-LD validThrough expiration
+    if let Ok(re) = Regex::new(r#"(?i)"validThrough"\s*:\s*"(\d{4}-\d{2}-\d{2})"#) {
+        if let Some(c) = re.captures(html) {
+            if let Ok(valid_through) = NaiveDate::parse_from_str(&c[1], "%Y-%m-%d") {
+                if valid_through < today {
+                    closed = true;
+                }
+            }
+        }
+    }
+
+    // 1. LinkedIn guest job posting relative age
+    if let Ok(re) = Regex::new(r#"(?is)posted-time-ago__text[^>]*>(.*?)</span>"#) {
+        if let Some(c) = re.captures(html) {
+            let txt = strip_html(&c[1]);
+            if let Some(age) = post_age_days(&txt, today) {
+                return (Some(today - Duration::days(age)), closed);
+            }
+        }
+    }
+
+    // 2. Structured JSON-LD / hydration datePosted
+    if let Ok(re) = Regex::new(r#"(?i)"datePosted"\s*:\s*"([^"]{8,40})""#) {
+        if let Some(c) = re.captures(html) {
+            if let Some(age) = post_age_days(&c[1], today) {
+                return (Some(today - Duration::days(age)), closed);
+            }
+        }
+    }
+
+    // 3. Visible "Posted 6 days ago" / "Reposted 3 months ago" / "Posted on 4 Dec 2026"
+    if let Ok(re) = Regex::new(
+        r"(?i)(?:re)?posted(?:\s+on)?\s+((?:\d+\+?\s*(?:minute|min|hour|hr|day|week|month|year)s?\s+ago)|today|yesterday|[a-z]+\s+\d{1,2},?\s+\d{4}|\d{1,2}\s+[a-z]+\s+\d{4})",
+    ) {
+        if let Some(c) = re.captures(html) {
+            if let Some(age) = post_age_days(&c[1], today) {
+                return (Some(today - Duration::days(age)), closed);
+            }
+        }
+    }
+
+    (None, closed)
+}
+
+/// Extract a concise plain-text job description snippet from a LinkedIn guest posting HTML page.
+fn extract_linkedin_summary(html: &str) -> String {
+    let Ok(re) = Regex::new(r#"(?is)show-more-less-html__markup[^>]*>(.*?)</div>"#) else {
+        return String::new();
+    };
+    re.captures(html)
+        .map(|c| strip_html(&c[1]).chars().take(600).collect())
+        .unwrap_or_default()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum VerifyOutcome {
+    Verified,
+    Closed,
+    Unverified,
+}
+
+async fn verify_job_listing(
+    http: &reqwest::Client,
+    job: &mut Job,
+    today: NaiveDate,
+) -> VerifyOutcome {
+    // 1. Naukri URLs directly encode posting date (-DDMMYYxxxxxx)
+    if let Some(date) = naukri_date_from_url(&job.url, today) {
+        job.posted = date.format("%Y-%m-%d").to_string();
+        job.posted_verified = true;
+        return VerifyOutcome::Verified;
+    }
+
+    // 2. LinkedIn job postings: query the public guest endpoint (retry once on 429)
+    if let Some(id) = linkedin_job_id(&job.url) {
+        let api_url = format!("https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{id}");
+        for attempt in 0..2 {
+            let res = match http
+                .get(&api_url)
+                .timeout(StdDuration::from_secs(15))
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(_) => return VerifyOutcome::Unverified,
+            };
+            let status = res.status().as_u16();
+            if status == 404 || status == 410 {
+                return VerifyOutcome::Closed;
+            }
+            if status == 429 && attempt == 0 {
+                tokio::time::sleep(StdDuration::from_secs(3)).await;
+                continue;
+            }
+            if !res.status().is_success() {
+                return VerifyOutcome::Unverified;
+            }
+            let Ok(html) = read_limited_body(res, MAX_FEED_BYTES).await else {
+                return VerifyOutcome::Unverified;
+            };
+            let (date, closed) = extract_page_freshness(&html, today);
+            if closed {
+                return VerifyOutcome::Closed;
+            }
+            if job.summary.trim().is_empty() {
+                let summary = extract_linkedin_summary(&html);
+                if !summary.is_empty() {
+                    job.summary = summary;
+                }
+            }
+            if let Some(d) = date {
+                if !job.posted_verified || job.posted.is_empty() {
+                    job.posted = d.format("%Y-%m-%d").to_string();
+                    job.posted_verified = true;
+                }
+                return VerifyOutcome::Verified;
+            }
+            return if job.posted_verified {
+                VerifyOutcome::Verified
+            } else {
+                VerifyOutcome::Unverified
+            };
+        }
+        return VerifyOutcome::Unverified;
+    }
+
+    // 3. Other public job pages (Workday, Wellfound, DailyRemote, Greenhouse, Lever, etc.)
+    if !safe_http_url(&job.url) || job.url.to_ascii_lowercase().starts_with("http://") {
+        return VerifyOutcome::Unverified;
+    }
+    let res = match http
+        .get(&job.url)
+        .timeout(StdDuration::from_secs(15))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => return VerifyOutcome::Unverified,
+    };
+    let status = res.status().as_u16();
+    if status == 404 || status == 410 {
+        return VerifyOutcome::Closed;
+    }
+    if !res.status().is_success() {
+        return VerifyOutcome::Unverified;
+    }
+    let Ok(html) = read_limited_body(res, MAX_FEED_BYTES).await else {
+        return VerifyOutcome::Unverified;
+    };
+    let (date, closed) = extract_page_freshness(&html, today);
+    if closed {
+        return VerifyOutcome::Closed;
+    }
+    if let Some(d) = date {
+        job.posted = d.format("%Y-%m-%d").to_string();
+        job.posted_verified = true;
+        return VerifyOutcome::Verified;
+    }
+    VerifyOutcome::Unverified
+}
+
+fn parse_linkedin_search_cards(html: &str, today: NaiveDate) -> Vec<Job> {
+    let mut out = Vec::new();
+    let card_re = Regex::new(r"(?s)<li[^>]*>(.*?)</li>").unwrap();
+    let title_re = Regex::new(r"(?s)base-search-card__title[^>]*>(.*?)</h3>").unwrap();
+    let company_re = Regex::new(r"(?s)base-search-card__subtitle[^>]*>(.*?)</h4>").unwrap();
+    let loc_re = Regex::new(r"(?s)job-search-card__location[^>]*>(.*?)</span>").unwrap();
+    let url_re = Regex::new(r#"href="(https://[^"]*linkedin\.com/jobs/view/[^"?#]+)"#).unwrap();
+    let dt_re = Regex::new(r#"<time[^>]*datetime="(\d{4}-\d{2}-\d{2})"[^>]*>"#).unwrap();
+    let ago_re = Regex::new(r"(?s)<time[^>]*>(.*?)</time>").unwrap();
+
+    for cap in card_re.captures_iter(html) {
+        let block = &cap[1];
+        let Some(url_m) = url_re.captures(block) else {
+            continue;
+        };
+        let url = strip_html(&url_m[1]);
+        let title = title_re
+            .captures(block)
+            .map(|c| strip_html(&c[1]))
+            .unwrap_or_default();
+        let company = company_re
+            .captures(block)
+            .map(|c| strip_html(&c[1]))
+            .unwrap_or_default();
+        let location = loc_re
+            .captures(block)
+            .map(|c| strip_html(&c[1]))
+            .unwrap_or_default();
+        let posted = dt_re
+            .captures(block)
+            .map(|c| c[1].to_string())
+            .or_else(|| {
+                ago_re
+                    .captures(block)
+                    .and_then(|c| post_age_days(&strip_html(&c[1]), today))
+                    .map(|age| (today - Duration::days(age)).format("%Y-%m-%d").to_string())
+            })
+            .unwrap_or_default();
+        if title.is_empty() || posted.is_empty() {
+            continue;
+        }
+        let before = out.len();
+        push_job(
+            &mut out,
+            JobCandidate {
+                title,
+                company,
+                location,
+                url,
+                posted,
+                salary: String::new(),
+                email: String::new(),
+                summary: String::new(),
+            },
+        );
+        if out.len() > before {
+            out.last_mut().unwrap().posted_verified = true;
+        }
+    }
+    out
+}
+
+async fn linkedin_guest_search(
+    http: &reqwest::Client,
+    keywords: &str,
+    location: &str,
+    max_age_days: i64,
+    today: NaiveDate,
+) -> Result<Vec<Job>> {
+    let seconds = max_age_days.max(1) * 86_400;
+    let url = format!(
+        "https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search?keywords={}&location={}&f_TPR=r{seconds}&sortBy=DD&start=0",
+        percent_encode_query(keywords),
+        percent_encode_query(location)
+    );
+    let res = http
+        .get(&url)
+        .timeout(StdDuration::from_secs(20))
+        .send()
+        .await?;
+    if !res.status().is_success() {
+        return Err(anyhow!(
+            "LinkedIn guest search returned HTTP {}",
+            res.status()
+        ));
+    }
+    let html = read_limited_body(res, MAX_FEED_BYTES).await?;
+    Ok(parse_linkedin_search_cards(&html, today))
+}
+
+fn best_candidate_for_job<'a>(
+    job: &Job,
+    candidates: &'a [CandidateProfile],
+) -> Option<&'a CandidateProfile> {
+    if candidates.len() == 1 {
+        return Some(&candidates[0]);
+    }
+    let mut best: Option<(&CandidateProfile, i64)> = None;
+    for candidate in candidates {
+        if !job_matches_candidate(candidate, job) {
+            continue;
+        }
+        let mut temp = job.clone();
+        keyword_score(candidate, &mut temp);
+        if best.is_none_or(|(_, s)| temp.score > s) {
+            best = Some((candidate, temp.score));
+        }
+    }
+    best.map(|(c, _)| c)
+}
+
+fn title_matches_any_target(title: &str, p: &Profile) -> bool {
+    let lower = title.to_ascii_lowercase();
+    if p.exclude.iter().any(|x| lower.contains(x.as_str())) {
+        return false;
+    }
+    let targets = if !p.target_roles.is_empty() {
+        &p.target_roles
+    } else {
+        &p.good_titles
+    };
+    targets.is_empty() || targets.iter().any(|role| lower.contains(role.as_str()))
+}
+
+fn remote_location_allows_india(location: &str) -> bool {
+    let l = location.trim().to_ascii_lowercase();
+    if l.is_empty() {
+        return true;
+    }
+    ["india", "worldwide", "anywhere", "global", "apac", "asia"]
+        .iter()
+        .any(|k| l.contains(k))
+}
+
+fn parse_remoteok_jobs(body: &str, p: &Profile, today: NaiveDate) -> Vec<Job> {
+    let Ok(items) = serde_json::from_str::<Vec<Value>>(body) else {
+        return vec![];
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let title = item["position"].as_str().unwrap_or("").trim().to_string();
+        if title.is_empty() || !title_matches_any_target(&title, p) {
+            continue;
+        }
+        let location = item["location"].as_str().unwrap_or("").trim().to_string();
+        if !remote_location_allows_india(&location) {
+            continue;
+        }
+        let date_raw = item["date"].as_str().unwrap_or("");
+        let Some(age) = post_age_days(date_raw, today) else {
+            continue;
+        };
+        if age > p.max_post_age_days {
+            continue;
+        }
+        let url = item["apply_url"]
+            .as_str()
+            .filter(|u| !u.is_empty())
+            .or_else(|| item["url"].as_str())
+            .unwrap_or("")
+            .to_string();
+        let company = item["company"].as_str().unwrap_or("").to_string();
+        let tags = item["tags"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        let desc = strip_html(item["description"].as_str().unwrap_or(""));
+        let summary: String = if tags.is_empty() {
+            desc
+        } else {
+            format!("{tags}. {desc}")
+        }
+        .chars()
+        .take(600)
+        .collect();
+        let posted = (today - Duration::days(age)).format("%Y-%m-%d").to_string();
+        let before = out.len();
+        push_job(
+            &mut out,
+            JobCandidate {
+                title,
+                company,
+                location: if location.is_empty() {
+                    "Worldwide (Remote)".into()
+                } else {
+                    location
+                },
+                url,
+                posted,
+                salary: String::new(),
+                email: String::new(),
+                summary,
+            },
+        );
+        if out.len() > before {
+            out.last_mut().unwrap().posted_verified = true;
+        }
+    }
+    out
+}
+
+async fn fetch_remoteok_jobs(
+    http: &reqwest::Client,
+    p: &Profile,
+    today: NaiveDate,
+) -> Result<Vec<Job>> {
+    let res = http
+        .get("https://remoteok.com/api")
+        .timeout(StdDuration::from_secs(20))
+        .send()
+        .await?;
+    if !res.status().is_success() {
+        return Err(anyhow!("RemoteOK API returned HTTP {}", res.status()));
+    }
+    let body = read_limited_body(res, MAX_API_RESPONSE_BYTES).await?;
+    Ok(parse_remoteok_jobs(&body, p, today))
+}
+
+fn parse_weworkremotely_jobs(xml: &str, p: &Profile, today: NaiveDate) -> Vec<Job> {
+    let item_re = Regex::new(r"(?s)<item\b.*?</item>").unwrap();
+    let mut out = Vec::new();
+    for m in item_re.find_iter(xml) {
+        let block = m.as_str();
+        let raw_title = strip_html(&xml_tag(block, "title"));
+        let (company, title) = match raw_title.split_once(':') {
+            Some((c, t)) => (c.trim().to_string(), t.trim().to_string()),
+            None => (String::new(), raw_title),
+        };
+        if title.is_empty() || !title_matches_any_target(&title, p) {
+            continue;
+        }
+        let region = strip_html(&xml_tag(block, "region"));
+        if !remote_location_allows_india(&region) {
+            continue;
+        }
+        let pub_date = xml_tag(block, "pubDate");
+        let posted = chrono::DateTime::parse_from_rfc2822(pub_date.trim())
+            .map(|d| d.with_timezone(&Kolkata).format("%Y-%m-%d").to_string())
+            .unwrap_or_default();
+        let Some(age) = post_age_days(&posted, today) else {
+            continue;
+        };
+        if age > p.max_post_age_days {
+            continue;
+        }
+        let url = strip_html(&xml_tag(block, "link"));
+        let summary: String = strip_html(&xml_tag(block, "description"))
+            .chars()
+            .take(600)
+            .collect();
+        let before = out.len();
+        push_job(
+            &mut out,
+            JobCandidate {
+                title,
+                company,
+                location: if region.is_empty() {
+                    "Worldwide (Remote)".into()
+                } else {
+                    format!("{region} (Remote)")
+                },
+                url,
+                posted: (today - Duration::days(age)).format("%Y-%m-%d").to_string(),
+                salary: String::new(),
+                email: String::new(),
+                summary,
+            },
+        );
+        if out.len() > before {
+            out.last_mut().unwrap().posted_verified = true;
+        }
+    }
+    out
+}
+
+async fn fetch_weworkremotely_jobs(
+    http: &reqwest::Client,
+    p: &Profile,
+    today: NaiveDate,
+) -> Result<Vec<Job>> {
+    let res = http
+        .get("https://weworkremotely.com/remote-jobs.rss")
+        .timeout(StdDuration::from_secs(20))
+        .send()
+        .await?;
+    if !res.status().is_success() {
+        return Err(anyhow!("WeWorkRemotely RSS returned HTTP {}", res.status()));
+    }
+    let xml = read_limited_body(res, MAX_API_RESPONSE_BYTES).await?;
+    Ok(parse_weworkremotely_jobs(&xml, p, today))
+}
+
+fn parse_himalayas_jobs(body: &str, p: &Profile, today: NaiveDate) -> Vec<Job> {
+    let Ok(v) = serde_json::from_str::<Value>(body) else {
+        return vec![];
+    };
+    let Some(items) = v["jobs"].as_array() else {
+        return vec![];
+    };
+    let now_ts = Utc::now().timestamp();
+    let mut out = Vec::new();
+    for item in items {
+        let title = item["title"].as_str().unwrap_or("").trim().to_string();
+        if title.is_empty() || !title_matches_any_target(&title, p) {
+            continue;
+        }
+        if let Some(exp) = item["expiryDate"].as_i64() {
+            if exp > 0 && exp < now_ts {
+                continue;
+            }
+        }
+        let locs: Vec<&str> = item["locationRestrictions"]
+            .as_array()
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        if !locs.is_empty() && !locs.iter().any(|l| remote_location_allows_india(l)) {
+            continue;
+        }
+        let Some(pub_ts) = item["pubDate"].as_i64() else {
+            continue;
+        };
+        let Some(dt) = chrono::DateTime::from_timestamp(pub_ts, 0) else {
+            continue;
+        };
+        let posted = dt.with_timezone(&Kolkata).format("%Y-%m-%d").to_string();
+        let Some(age) = post_age_days(&posted, today) else {
+            continue;
+        };
+        if age > p.max_post_age_days {
+            continue;
+        }
+        let url = item["applicationLink"]
+            .as_str()
+            .filter(|u| !u.is_empty())
+            .or_else(|| item["guid"].as_str())
+            .unwrap_or("")
+            .to_string();
+        let company = item["companyName"].as_str().unwrap_or("").to_string();
+        let excerpt = strip_html(
+            item["excerpt"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| item["description"].as_str())
+                .unwrap_or(""),
+        );
+        let summary: String = excerpt.chars().take(600).collect();
+        let location = if locs.is_empty() {
+            "Worldwide (Remote)".into()
+        } else {
+            format!("{} (Remote)", locs.join(", "))
+        };
+        let before = out.len();
+        push_job(
+            &mut out,
+            JobCandidate {
+                title,
+                company,
+                location,
+                url,
+                posted: (today - Duration::days(age)).format("%Y-%m-%d").to_string(),
+                salary: String::new(),
+                email: String::new(),
+                summary,
+            },
+        );
+        if out.len() > before {
+            out.last_mut().unwrap().posted_verified = true;
+        }
+    }
+    out
+}
+
+async fn fetch_himalayas_jobs(
+    http: &reqwest::Client,
+    p: &Profile,
+    today: NaiveDate,
+) -> Result<Vec<Job>> {
+    let res = http
+        .get("https://himalayas.app/jobs/api?limit=50")
+        .timeout(StdDuration::from_secs(20))
+        .send()
+        .await?;
+    if !res.status().is_success() {
+        return Err(anyhow!("Himalayas API returned HTTP {}", res.status()));
+    }
+    let body = read_limited_body(res, MAX_API_RESPONSE_BYTES).await?;
+    Ok(parse_himalayas_jobs(&body, p, today))
+}
+
 /// Find a "posted 3 days ago" style phrase inside page text
 fn find_posted(text: &str) -> String {
     Regex::new(r"(?i)(\d+\+?\s*(?:day|week|month|year)s?\s+ago|just posted|today|yesterday)")
@@ -1398,12 +2057,13 @@ fn find_posted(text: &str) -> String {
 
 async fn groq_search(g: &Groq, query: &str, today: &str, max_age: i64) -> Result<Vec<Job>> {
     let system = "You find real, currently open job postings using web search. Search once or twice, then answer. \
-Today is TODAY. Only include jobs POSTED IN THE LAST MAXAGE DAYS; skip anything older or with no sign of being recent. \
-Only include jobs you actually found in the search results, with the exact URL of the job posting. Never invent jobs, links or emails. \
+Today is TODAY. Only include jobs POSTED IN THE LAST MAXAGE DAYS; skip anything older, reposted months ago, marked 'No longer accepting applications' / 'Expired', or with no sign of being recent. \
+Only include jobs you actually found in the search results, with the exact URL of the job posting. Never invent jobs, links, dates or emails. \
+For 'posted', ONLY copy an exact date or relative age literally shown in the search result or job page (e.g. '2026-12-18' or '3 days ago'). If no posting date is shown, leave 'posted' as an empty string '' — NEVER guess or default to TODAY. \
 Results can be job pages on portals OR hiring posts by HR / recruiters (for example LinkedIn posts with #hiring). \
 For remote job sites, only include roles open to candidates in India or worldwide (skip US-only / EU-only). \
 For a hiring post: title = the role being hired, company = the hiring company, url = the post's URL, contact_email = the email written in the post. \
-Your final answer must be ONLY this JSON, with no other text: {\"jobs\":[{\"title\":\"\",\"company\":\"\",\"location\":\"\",\"url\":\"\",\"posted\":\"posting date as YYYY-MM-DD, or the page's text like 3 days ago\",\
+Your final answer must be ONLY this JSON, with no other text: {\"jobs\":[{\"title\":\"\",\"company\":\"\",\"location\":\"\",\"url\":\"\",\"posted\":\"exact YYYY-MM-DD or relative text literally printed in the source, else empty\",\
 \"salary\":\"if shown, else empty\",\"contact_email\":\"recruiter email only if it is written in the posting, else empty\",\
 \"summary\":\"required skills, tech stack, years of experience and domain (max 40 words)\"}]}"
         .replace("TODAY", today)
@@ -1601,6 +2261,9 @@ async fn alert_feeds(http: &reqwest::Client, p: &Profile) -> Vec<Job> {
                 if j.source == "Company site" {
                     j.source = "Google Alert".into();
                 }
+                if !j.posted.is_empty() {
+                    j.posted_verified = true;
+                }
                 n += 1;
             }
         }
@@ -1770,9 +2433,22 @@ async fn main() -> Result<()> {
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(StdDuration::from_secs(10))
         .build()?;
+    let verify_http = reqwest::Client::builder()
+        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 3 || attempt.url().scheme() != "https" {
+                attempt.stop()
+            } else {
+                attempt.follow()
+            }
+        }))
+        .connect_timeout(StdDuration::from_secs(10))
+        .build()?;
 
     let now = Utc::now().with_timezone(&Kolkata);
     let today = now.format("%Y-%m-%d").to_string();
+    let today_d = now.date_naive();
 
     // 1. Previous data from the live site (so history and statuses carry over between runs)
     let mut db: Db = Db::default();
@@ -1863,6 +2539,91 @@ async fn main() -> Result<()> {
     }
 
     let mut found: Vec<Job> = vec![];
+    // 2a. Direct LinkedIn guest search filtered strictly to the last max_post_age_days (newest first, 0 AI tokens)
+    let li_roles: Vec<String> = if !p.target_roles.is_empty() {
+        p.target_roles.clone()
+    } else {
+        p.good_titles.clone()
+    };
+    if !li_roles.is_empty() {
+        let slot = current_slot();
+        let run_no = now.ordinal() as usize * 4 + slot;
+        let li_queries = 2.min(li_roles.len());
+        println!(
+            "LinkedIn fresh search (last {} days, sortBy=DD): {} role(s)",
+            p.max_post_age_days, li_queries
+        );
+        for i in 0..li_queries {
+            let role = &li_roles[(run_no * li_queries + i) % li_roles.len()];
+            match linkedin_guest_search(&verify_http, role, "India", p.max_post_age_days, today_d)
+                .await
+            {
+                Ok(jobs) => {
+                    println!("  LinkedIn \"{role}\" → {} fresh cards", jobs.len());
+                    let mut enriched = 0usize;
+                    for mut job in jobs {
+                        if !title_matches_any_target(&job.title, &p) {
+                            continue;
+                        }
+                        if job.summary.is_empty() && enriched < 8 {
+                            enriched += 1;
+                            if verify_job_listing(&verify_http, &mut job, today_d).await
+                                == VerifyOutcome::Closed
+                            {
+                                println!(
+                                    "    Skipped closed LinkedIn job: {} – {}",
+                                    job.company, job.title
+                                );
+                                continue;
+                            }
+                            pause().await;
+                        }
+                        let chosen = best_candidate_for_job(&job, &candidates).or_else(|| {
+                            // If LinkedIn detail fetch was rate-limited, still keep a verified role-matching card
+                            if job.summary.is_empty() && job.posted_verified {
+                                candidates.first()
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(candidate) = chosen {
+                            attach_candidate(&mut job, candidate);
+                            found.push(job);
+                        }
+                    }
+                }
+                Err(e) => println!("  LinkedIn \"{role}\" skipped: {e}"),
+            }
+            pause().await;
+        }
+    }
+
+    // 2b. Direct free remote job feeds (RemoteOK, WeWorkRemotely, Himalayas) — checked every run, 0 AI tokens
+    println!("Remote feeds check (RemoteOK, WeWorkRemotely, Himalayas):");
+    let (rok, wwr, him) = tokio::join!(
+        fetch_remoteok_jobs(&verify_http, &p, today_d),
+        fetch_weworkremotely_jobs(&verify_http, &p, today_d),
+        fetch_himalayas_jobs(&verify_http, &p, today_d),
+    );
+    for (name, res) in [
+        ("RemoteOK", rok),
+        ("WeWorkRemotely", wwr),
+        ("Himalayas", him),
+    ] {
+        match res {
+            Ok(jobs) => {
+                println!("  {name} → {} matching fresh jobs", jobs.len());
+                for mut job in jobs {
+                    if let Some(candidate) = best_candidate_for_job(&job, &candidates) {
+                        attach_candidate(&mut job, candidate);
+                        found.push(job);
+                    }
+                }
+            }
+            Err(e) => println!("  {name} skipped: {e}"),
+        }
+    }
+
     if let Some(g) = groq.as_ref().filter(|_| !p.searches.is_empty()) {
         // Keep the original portal rotation for profile.json-only mode. With a CV folder,
         // rotate candidates and use the configured query only for its site/remote hints.
@@ -1915,29 +2676,24 @@ async fn main() -> Result<()> {
                 pause().await;
             }
         } else {
-            let query_count = per_run.min(candidates.len().max(1));
-            println!(
-                "Slot {slot}: {} candidate-specific web searches",
-                query_count
-            );
+            // Run up to searches_per_run (capped only by total configured queries) so every site is checked every run
+            let query_count = per_run.min(p.searches.len().max(1));
+            println!("Slot {slot}: {query_count} web searches across all configured sites");
             for i in 0..query_count {
-                let candidate = &candidates[(run_no * query_count + i) % candidates.len()];
+                let candidate = &candidates[(run_no + i) % candidates.len()];
                 let base_query = &p.searches[(run_no * query_count + i) % p.searches.len()];
                 let query = candidate_search_query(base_query, candidate);
                 match groq_search(g, &query, &today, p.max_post_age_days).await {
-                    Ok(mut jobs) => {
-                        for job in &mut jobs {
-                            attach_candidate(job, candidate);
+                    Ok(jobs) => {
+                        println!("  \"{query}\" → {} jobs", jobs.len());
+                        for mut job in jobs {
+                            let chosen =
+                                best_candidate_for_job(&job, &candidates).unwrap_or(candidate);
+                            attach_candidate(&mut job, chosen);
+                            found.push(job);
                         }
-                        println!(
-                            "  {} / \"{}\" → {} jobs",
-                            candidate.file_name,
-                            query,
-                            jobs.len()
-                        );
-                        found.extend(jobs);
                     }
-                    Err(e) => println!("  {} / \"{}\" failed: {e}", candidate.file_name, query),
+                    Err(e) => println!("  \"{query}\" failed: {e}"),
                 }
                 pause().await;
             }
@@ -1961,31 +2717,69 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Keep only recent postings. Relative dates ("3 days ago") become real dates for the dashboard.
-    let today_d = now.date_naive();
-    // Drop jobs that mention none of your skills (e.g. building architects, sales, writers)
+    // Drop jobs that mention none of your skills (allow verified LinkedIn cards whose description fetch was rate-limited)
     if p.require_skill_match {
         let before = found.len();
-        found.retain(|j| job_matches_candidate(profile_for_job(j, &candidates), j));
+        found.retain(|j| {
+            job_matches_candidate(profile_for_job(j, &candidates), j)
+                || (j.posted_verified
+                    && j.summary.is_empty()
+                    && linkedin_job_id(&j.url).is_some()
+                    && title_matches_any_target(&j.title, &p))
+        });
         println!(
             "Match at least one of your skills: {} of {}",
             found.len(),
             before
         );
     }
+    // Verify real posting dates and open/closed status for unverified new jobs before scoring
+    let mut verified_found: Vec<Job> = Vec::with_capacity(found.len());
+    let mut closed_or_unverified_li = 0usize;
+    for mut j in found {
+        if j.posted_verified {
+            verified_found.push(j);
+            continue;
+        }
+        match verify_job_listing(&verify_http, &mut j, today_d).await {
+            VerifyOutcome::Closed => {
+                println!("  Dropped closed/expired: {} – {}", j.company, j.title);
+                closed_or_unverified_li += 1;
+            }
+            VerifyOutcome::Unverified if linkedin_job_id(&j.url).is_some() => {
+                // LinkedIn LLM search dates are frequently months stale; require verification
+                println!(
+                    "  Dropped unverified LinkedIn listing: {} – {}",
+                    j.company, j.title
+                );
+                closed_or_unverified_li += 1;
+            }
+            VerifyOutcome::Verified | VerifyOutcome::Unverified => {
+                verified_found.push(j);
+            }
+        }
+        pause().await;
+    }
+    if closed_or_unverified_li > 0 {
+        println!(
+            "Filtered closed or unverified LinkedIn postings: {}",
+            closed_or_unverified_li
+        );
+    }
+    found = verified_found;
+    // Keep only recent postings with a known date. Relative dates become YYYY-MM-DD.
     let before = found.len();
     found.retain_mut(|j| match post_age_days(&j.posted, today_d) {
-        Some(age) if age > p.max_post_age_days => false,
-        Some(age) => {
+        Some(age) if age <= p.max_post_age_days => {
             j.posted = (today_d - Duration::days(age))
                 .format("%Y-%m-%d")
                 .to_string();
             true
         }
-        None => true,
+        _ => false,
     });
     println!(
-        "Posted in the last {} days: {} of {} (older ones dropped)",
+        "Posted in the last {} days (date required): {} of {} (older/undated dropped)",
         p.max_post_age_days,
         found.len(),
         before
@@ -2067,6 +2861,36 @@ async fn main() -> Result<()> {
         println!("Cover letters written: {letters}");
     }
 
+    // Re-verify previously saved unverified jobs so stale/closed postings already in db.jobs get purged
+    let mut kept_existing: Vec<Job> = Vec::with_capacity(db.jobs.len());
+    let mut rechecked = 0usize;
+    let mut purged_stale = 0usize;
+    for mut j in std::mem::take(&mut db.jobs) {
+        if !j.posted_verified && rechecked < 40 {
+            rechecked += 1;
+            let outcome = verify_job_listing(&verify_http, &mut j, today_d).await;
+            if outcome == VerifyOutcome::Closed {
+                println!("  Purged closed saved job: {} – {}", j.company, j.title);
+                purged_stale += 1;
+                continue;
+            }
+            if outcome == VerifyOutcome::Unverified && linkedin_job_id(&j.url).is_some() {
+                println!(
+                    "  Purged unverified saved LinkedIn job: {} – {}",
+                    j.company, j.title
+                );
+                purged_stale += 1;
+                continue;
+            }
+            pause().await;
+        }
+        kept_existing.push(j);
+    }
+    if purged_stale > 0 {
+        println!("Purged {purged_stale} closed/unverified saved job(s)");
+    }
+    db.jobs = kept_existing;
+
     // 7. Merge, drop old jobs, save
     let new_count = fresh.len();
     db.jobs.extend(fresh);
@@ -2075,9 +2899,15 @@ async fn main() -> Result<()> {
         .to_string();
     let max_age = p.max_post_age_days;
     db.jobs.retain(|j| {
+        let skill_ok = !p.require_skill_match
+            || job_matches_candidate(profile_for_job(j, &candidates), j)
+            || (j.posted_verified
+                && j.summary.is_empty()
+                && linkedin_job_id(&j.url).is_some()
+                && title_matches_any_target(&j.title, &p));
         (j.first_seen.is_empty() || j.first_seen >= cutoff)
-            && post_age_days(&j.posted, today_d).is_none_or(|a| a <= max_age)
-            && (!p.require_skill_match || job_matches_candidate(profile_for_job(j, &candidates), j))
+            && post_age_days(&j.posted, today_d).is_some_and(|a| a <= max_age)
+            && skill_ok
     });
     // Tidy titles and dates of jobs saved by earlier versions
     for j in db.jobs.iter_mut() {
@@ -2120,7 +2950,7 @@ async fn main() -> Result<()> {
         })
         .collect();
     db.jobs
-        .sort_by(|a, b| b.first_seen.cmp(&a.first_seen).then(b.score.cmp(&a.score)));
+        .sort_by(|a, b| b.posted.cmp(&a.posted).then(b.score.cmp(&a.score)));
     db.runs.push(RunLog {
         at: now.format("%Y-%m-%d %H:%M").to_string(),
         found: found_count,
@@ -2157,9 +2987,193 @@ mod tests {
         assert_eq!(post_age_days("Dec 4, 2026", today), Some(6));
         assert_eq!(post_age_days("Posted on 08-12-2026", today), Some(2));
         assert_eq!(post_age_days("2026-12-08", today), Some(2));
+        assert_eq!(post_age_days("2026-12-08T10:57:01Z", today), Some(2));
         assert_eq!(post_age_days("3 days ago", today), Some(3));
+        assert_eq!(post_age_days("Reposted 3 months ago", today), Some(90));
+        assert_eq!(post_age_days("6 hours ago", today), Some(0));
+        assert_eq!(post_age_days("2w ago", today), Some(14));
         assert_eq!(post_age_days("30+ days ago", today), Some(30));
+        assert_eq!(post_age_days("2027-01-15", today), None);
         assert_eq!(post_age_days("", today), None);
+    }
+
+    #[test]
+    fn parses_url_dates_and_linkedin_ids() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        assert_eq!(
+            naukri_date_from_url(
+                "https://www.naukri.com/job-listings-product-manager-vxceed-bengaluru-8-to-10-years-280426026175",
+                today
+            ),
+            NaiveDate::from_ymd_opt(2026, 4, 28)
+        );
+        assert_eq!(
+            naukri_date_from_url(
+                "https://www.naukri.com/job-listings-senior-pm-081026946597?src=foo",
+                today
+            ),
+            NaiveDate::from_ymd_opt(2026, 10, 8)
+        );
+        assert_eq!(
+            naukri_date_from_url("https://example.com/job-280426026175", today),
+            None
+        );
+        assert_eq!(
+            linkedin_job_id(
+                "https://in.linkedin.com/jobs/view/ai-product-manager-at-bitespeed-4451631161"
+            ),
+            Some("4451631161".into())
+        );
+        assert_eq!(
+            linkedin_job_id("https://www.linkedin.com/jobs/view/4501637101?trk=public"),
+            Some("4501637101".into())
+        );
+        assert_eq!(
+            linkedin_job_id("https://www.linkedin.com/posts/someone-123456"),
+            None
+        );
+    }
+
+    #[test]
+    fn extracts_freshness_from_job_pages() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        let li_closed = r#"<span class="posted-time-ago__text topcard__flavor--metadata"> 3 months ago </span><span class="closed-job__flavor--closed">No longer accepting applications</span>"#;
+        let (date, closed) = extract_page_freshness(li_closed, today);
+        assert!(closed);
+        assert_eq!(date, Some(today - Duration::days(90)));
+
+        let li_open =
+            r#"<span class="posted-time-ago__text topcard__flavor--metadata"> 3 days ago </span>"#;
+        let (date, closed) = extract_page_freshness(li_open, today);
+        assert!(!closed);
+        assert_eq!(date, Some(today - Duration::days(3)));
+
+        let json_ld =
+            r#"<script type="application/ld+json">{"datePosted":"2026-12-08T10:57:01Z"}</script>"#;
+        let (date, closed) = extract_page_freshness(json_ld, today);
+        assert!(!closed);
+        assert_eq!(date, NaiveDate::from_ymd_opt(2026, 12, 8));
+
+        let expired = r#"{"datePosted":"2026-12-18","validThrough":"2026-12-19"}"#;
+        let (date, closed) = extract_page_freshness(expired, today);
+        assert!(closed);
+        assert_eq!(date, NaiveDate::from_ymd_opt(2026, 12, 18));
+
+        let daily_remote = r#"<div>Posted 6 days ago</div>"#;
+        let (date, closed) = extract_page_freshness(daily_remote, today);
+        assert!(!closed);
+        assert_eq!(date, Some(today - Duration::days(6)));
+    }
+
+    #[test]
+    fn preserves_or_site_hints_in_search_query() {
+        let base = Profile {
+            name: "Test".into(),
+            email: "t@example.com".into(),
+            phone: String::new(),
+            experience_years: 10.0,
+            summary: String::new(),
+            searches: vec![],
+            core_skills: vec!["product strategy".into(), "saas".into()],
+            ai_skills: vec!["genai".into()],
+            good_titles: vec!["product manager".into()],
+            target_roles: vec!["senior product manager".into(), "ai product manager".into()],
+            good_locations: vec!["bangalore".into()],
+            domain_bonus: vec![],
+            exclude: vec!["intern".into()],
+            alert_feeds: vec![],
+            dashboard_min_score: 40,
+            require_skill_match: true,
+            keep_days: 10,
+            max_ai_scores_per_run: 10,
+            max_cover_letters_per_run: 2,
+            min_score_for_cover_letter: 60,
+            searches_per_run: 10,
+            max_post_age_days: 10,
+            cv_dir: "cvs".into(),
+        };
+        let c = candidate_from_profile(&base, "profile.json".into());
+        let q = candidate_search_query("site:greenhouse.io OR site:lever.co", &c);
+        assert!(q.contains("site:greenhouse.io OR site:lever.co"));
+        let q2 = candidate_search_query("site:linkedin.com/posts #hiring", &c);
+        assert!(q2.contains("site:linkedin.com/posts #hiring"));
+    }
+
+    #[test]
+    fn parses_remote_feeds_and_filters_region_and_age() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        let p = Profile {
+            name: "Test".into(),
+            email: "t@example.com".into(),
+            phone: String::new(),
+            experience_years: 10.0,
+            summary: String::new(),
+            searches: vec![],
+            core_skills: vec!["saas".into()],
+            ai_skills: vec![],
+            good_titles: vec!["product manager".into()],
+            target_roles: vec!["product manager".into()],
+            good_locations: vec!["india".into()],
+            domain_bonus: vec![],
+            exclude: vec!["intern".into()],
+            alert_feeds: vec![],
+            dashboard_min_score: 40,
+            require_skill_match: true,
+            keep_days: 10,
+            max_ai_scores_per_run: 10,
+            max_cover_letters_per_run: 2,
+            min_score_for_cover_letter: 60,
+            searches_per_run: 10,
+            max_post_age_days: 10,
+            cv_dir: "cvs".into(),
+        };
+        let rok = r#"[
+            {"legal":"notice"},
+            {"position":"Senior Product Manager","company":"Acme","location":"Worldwide","date":"2026-12-20T00:00:00Z","apply_url":"https://remoteok.com/1","tags":["saas"],"description":"Build SaaS"},
+            {"position":"Senior Product Manager","company":"USCo","location":"US Only","date":"2026-12-20T00:00:00Z","apply_url":"https://remoteok.com/2","tags":["saas"],"description":"US"},
+            {"position":"Senior Product Manager","company":"OldCo","location":"India","date":"2026-11-01T00:00:00Z","apply_url":"https://remoteok.com/3","tags":["saas"],"description":"Old"}
+        ]"#;
+        let jobs = parse_remoteok_jobs(rok, &p, today);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].company, "Acme");
+        assert!(jobs[0].posted_verified);
+
+        let wwr = r#"<rss><channel><item>
+            <title>Globex: AI Product Manager</title>
+            <region>Anywhere in the World</region>
+            <pubDate>Sun, 20 Dec 2026 10:00:00 +0000</pubDate>
+            <link>https://weworkremotely.com/remote-jobs/1</link>
+            <description>Lead SaaS AI roadmap</description>
+        </item></channel></rss>"#;
+        let wjobs = parse_weworkremotely_jobs(wwr, &p, today);
+        assert_eq!(wjobs.len(), 1);
+        assert_eq!(wjobs[0].company, "Globex");
+        assert_eq!(wjobs[0].title, "AI Product Manager");
+        assert!(wjobs[0].posted_verified);
+    }
+
+    #[test]
+    fn parses_linkedin_guest_search_cards() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        let html = r#"
+        <li>
+          <a href="https://in.linkedin.com/jobs/view/principal-product-manager-at-oracle-4501637101?trackingId=abc">link</a>
+          <h3 class="base-search-card__title"> Principal Product Manager </h3>
+          <h4 class="base-search-card__subtitle"> Oracle </h4>
+          <span class="job-search-card__location"> Hyderabad, Telangana, India </span>
+          <time datetime="2026-12-17">3 days ago</time>
+        </li>"#;
+        let jobs = parse_linkedin_search_cards(html, today);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].title, "Principal Product Manager");
+        assert_eq!(jobs[0].company, "Oracle");
+        assert_eq!(jobs[0].location, "Hyderabad, Telangana, India");
+        assert_eq!(jobs[0].posted, "2026-12-17");
+        assert!(jobs[0].posted_verified);
+        assert_eq!(
+            jobs[0].url,
+            "https://in.linkedin.com/jobs/view/principal-product-manager-at-oracle-4501637101"
+        );
     }
     #[test]
     fn phone_scrub() {

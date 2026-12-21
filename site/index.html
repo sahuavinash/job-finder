@@ -61,6 +61,7 @@
   .src { font-size:11px; padding:2px 8px; border-radius:999px; background:#eef2f7; color:var(--navy); font-weight:600; }
   .cv { font-size:11px; padding:2px 8px; border-radius:999px; background:#ede9fe; color:#5b21b6; font-weight:600; }
   .new { font-size:11px; padding:2px 8px; border-radius:999px; background:#e7f6ee; color:var(--green); font-weight:700; }
+  .unverified { font-size:11px; padding:2px 8px; border-radius:999px; background:#fff4d6; color:#8a5a00; font-weight:600; }
   .reason { font-size:13px; margin-top:6px; }
   .missing { font-size:12px; color:#8a5a00; margin-top:3px; }
   .actions { display:grid; gap:6px; justify-items:end; align-content:start; }
@@ -223,8 +224,8 @@ const postedText = (d) => {
 let data = { jobs: [], runs: [] };
 let tab = "todo", source = "", candidate = "", selectedDate = "", tracker = {}, edits = {};
 // Empty date = all dates; otherwise only jobs first found on that day
-// A job's date = the day it was posted (falls back to the day the agent found it when the posting has no date)
-const jobDay = (j) => (/^\d{4}-\d{2}-\d{2}/.test(j.posted || "") ? j.posted.slice(0, 10) : j.first_seen || "");
+// A job's date = the actual posting date (never falls back to first_seen so undated jobs can't look fresh)
+const jobDay = (j) => (/^\d{4}-\d{2}-\d{2}/.test(j.posted || "") ? j.posted.slice(0, 10) : "");
 const candidateLabel = (j) => j.candidate_name || j.candidate_file || "Profile";
 const jobsForCandidate = () => (candidate ? data.jobs.filter((j) => (j.candidate_id || "") === candidate) : data.jobs);
 const jobsForSelectedDate = () => {
@@ -317,7 +318,7 @@ function tableHtml(jobs) {
   const body = rows.map((j) => {
     const s = statusOf(j), d = jobDay(j), a = ageDays(d);
     return `<tr>
-      <td class="nowrap" title="${esc(d)}">${a === null ? "–" : a === 0 ? "Today" : a === 1 ? "Yesterday" : a + " days ago"}<br><small style="color:var(--muted)">${esc(d)}</small></td>
+      <td class="nowrap" title="${esc(d)}">${a === null ? "–" : a === 0 ? "Today" : a === 1 ? "Yesterday" : a + " days ago"}${j.posted_verified === true ? "" : ' <span class="unverified" title="Posting date came from search snippet, not verified on the job page">unverified</span>'}<br><small style="color:var(--muted)">${esc(d)}</small></td>
       <td><span class="sc" style="background:${color(j.score)}" title="${j.ai ? "AI score" : "Keyword score"}">${j.score}</span></td>
       <td><a class="tt" href="${esc(j.url)}" target="_blank" rel="noopener noreferrer">${esc(j.title)}</a>${j.first_seen === todayStr() ? ' <span class="new">NEW</span>' : ""}</td>
       <td><span class="cv">${esc(candidateLabel(j))}</span></td>
@@ -345,8 +346,8 @@ function renderList() {
       <div class="score" style="background:${color(j.score)}" title="${j.ai ? "AI score" : "Keyword score"}">${j.score}</div>
       <div>
         <a class="title" href="${esc(j.url)}" target="_blank" rel="noopener noreferrer">${esc(j.title)}</a>
-        <div class="meta"><span class="src">${esc(j.source)}</span>${j.first_seen === todayStr() ? '<span class="new">NEW</span>' : ""}
-          <span class="cv">${esc(candidateLabel(j))}</span> ${esc(j.company)} · ${esc(j.location)}${j.salary ? " · " + esc(j.salary) : ""}${j.posted ? " · " + esc(postedText(j.posted)) : ""}</div>
+        <div class="meta"><span class="src">${esc(j.source)}</span>${j.first_seen === todayStr() ? '<span class="new">NEW</span>' : ""}${j.posted_verified === true ? "" : '<span class="unverified" title="Posting date came from search snippet, not verified on the job page">date unverified</span>'}
+          <span class="cv">${esc(candidateLabel(j))}</span> ${esc(j.company)} · ${esc(j.location)}${j.salary ? " · " + esc(j.salary) : ""}${j.posted ? " · " + esc(postedText(j.posted)) : " · date unknown"}</div>
         <div class="reason">${j.ai ? "AI: " : ""}${esc(j.reason)}</div>
         ${j.missing && j.missing.length ? `<div class="missing">Missing: ${esc(j.missing.join(", "))}</div>` : ""}
         ${t && t.applied ? `<div class="missing" style="color:var(--green)">Applied on ${esc(t.applied)}</div>` : ""}
@@ -501,7 +502,7 @@ fetch("jobs.json", { cache: "no-store" })
     $("candidate").innerHTML = '<option value="">All CVs</option>' + candidates
       .filter((c) => c && c.id)
       .map((c) => `<option value="${esc(c.id)}">${esc(c.name || c.file_name || "CV")}</option>`).join("");
-    // Show only jobs posted in the last N days (default 7). Jobs with no posting date are kept.
+    // Show only jobs with a known posting date in the last N days.
     const maxAge = d.max_post_age_days || 10;
     $("jobDate").min = new Date(Date.now() - maxAge * 86400000).toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
     $("allDates").textContent = `Last ${maxAge} days`;
@@ -514,7 +515,7 @@ fetch("jobs.json", { cache: "no-store" })
       .filter((j) => {
         if (!j || !safeJobUrl(j.url)) return false;
         const age = ageDays(j.posted);
-        return age === null || age <= maxAge;
+        return age !== null && age <= maxAge;
       })
       .map((j) => ({ ...j, url: safeJobUrl(j.url) }));
     const upd = formatIst(d.updated_at) || "–";
